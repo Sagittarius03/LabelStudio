@@ -243,12 +243,14 @@ class PrintPreviewDialog(QDialog):
         self.profile_save_button=QPushButton("＋");self.profile_save_button.setToolTip("Сохранить текущие настройки как профиль")
         self.profile_delete_button=QPushButton("−");self.profile_delete_button.setToolTip("Удалить выбранный профиль")
         profile_row.addWidget(self.profile_combo,1);profile_row.addWidget(self.profile_save_button);profile_row.addWidget(self.profile_delete_button);left_layout.addLayout(profile_row)
-        left_layout.addSpacing(4);range_title=QLabel("ДИАПАЗОН ВАРИАНТОВ");range_title.setObjectName("section");left_layout.addWidget(range_title)
+        left_layout.addSpacing(4);range_title=QLabel("КАКИЕ ЭТИКЕТКИ ПЕЧАТАТЬ");range_title.setObjectName("section");left_layout.addWidget(range_title)
         range_row=QHBoxLayout();self.start_spin=QSpinBox();self.end_spin=QSpinBox()
+        self.start_spin.setPrefix("с № ");self.end_spin.setPrefix("по № ")
         for spin in (self.start_spin,self.end_spin):spin.setRange(1,max(1,available))
         self.start_spin.setValue(min(max(1,start),max(1,available)));self.end_spin.setValue(min(max(self.start_spin.value(),end),max(1,available)))
         range_row.addWidget(self.start_spin);range_row.addWidget(QLabel("по"));range_row.addWidget(self.end_spin);left_layout.addLayout(range_row)
-        range_hint=QLabel("Выберите номера строк данных, которые нужно напечатать.");range_hint.setObjectName("hint");range_hint.setWordWrap(True);left_layout.addWidget(range_hint)
+        hint_text=("Укажите первую и последнюю строку исходных данных включительно. При импорте PDF номер строки соответствует этикетке в файле. Для каждой строки шаблон подставится по порядку тиража." if parent.rows else "Укажите первую и последнюю этикетку включительно. Шаблоны будут чередоваться по заданной последовательности.")
+        range_hint=QLabel(hint_text);range_hint.setObjectName("hint");range_hint.setWordWrap(True);left_layout.addWidget(range_hint)
         copies_title=QLabel("КОЛИЧЕСТВО КОПИЙ ДИАПАЗОНА");copies_title.setObjectName("section");left_layout.addWidget(copies_title)
         self.copies_spin=QSpinBox();self.copies_spin.setRange(1,9999);self.copies_spin.setValue(max(1,copies));left_layout.addWidget(self.copies_spin)
         orientation_title=QLabel("ОРИЕНТАЦИЯ ЭТИКЕТКИ");orientation_title.setObjectName("section");left_layout.addWidget(orientation_title)
@@ -278,11 +280,37 @@ class PrintPreviewDialog(QDialog):
         body.addWidget(left)
 
         preview_card=QFrame();preview_card.setObjectName("previewCard");preview_layout=QVBoxLayout(preview_card);preview_layout.setContentsMargins(14,12,14,12);preview_layout.setSpacing(9)
-        preview_head=QHBoxLayout();preview_title=QLabel("ПРЕДВАРИТЕЛЬНЫЙ ПРОСМОТР");preview_title.setObjectName("section");preview_head.addWidget(preview_title);preview_head.addStretch()
+        preview_head=QHBoxLayout();preview_title=QLabel("ПРЕДПРОСМОТР ПЕЧАТИ");preview_title.setObjectName("section");preview_head.addWidget(preview_title);preview_head.addStretch()
         self.page_spin=QSpinBox();self.page_spin.setRange(1,1);preview_head.addWidget(QLabel("Страница"));preview_head.addWidget(self.page_spin);self.page_total=QLabel("из 1");preview_head.addWidget(self.page_total)
         zoom_out=QPushButton("−");zoom_in=QPushButton("+");fit_width=QPushButton("По ширине");fit_page=QPushButton("Целиком")
         for button in (zoom_out,zoom_in,fit_width,fit_page):preview_head.addWidget(button)
         preview_layout.addLayout(preview_head)
+        class RibbonPreview(QWidget):
+            def __init__(self,dialog):
+                super().__init__(dialog);self.dialog=dialog;self.setMinimumHeight(112);self.setMaximumHeight(128)
+            def paintEvent(self,event):
+                dialog=self.dialog;p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                p.fillRect(self.rect(),QColor("#f3f6fb"))
+                if not getattr(dialog,"ordered",None):p.end();return
+                count=min(7,len(dialog.ordered));slot_w=(self.width()-20)/7;gap=3
+                for i,(template,row) in enumerate(dialog.ordered[:count]):
+                    slot=QRectF(8+i*slot_w,5,slot_w-gap,self.height()-10)
+                    label_area=QRectF(slot.left()+3,slot.top()+3,slot.width()-6,slot.height()-29)
+                    scale=min(label_area.width()/template.width,label_area.height()/template.height)
+                    w=template.width*scale;h=template.height*scale
+                    target=QRectF(label_area.center().x()-w/2,label_area.center().y()-h/2,w,h)
+                    dialog.owner._paint_label(p,row,target,template,show_editor_background=True)
+                    p.setPen(QPen(QColor("#4169e1" if i==0 else "#98a2b3"),1.5 if i==0 else 1))
+                    p.setBrush(Qt.BrushStyle.NoBrush);p.drawRoundedRect(target,2,2)
+                    p.setPen(QColor("#344054"));caption=QRectF(slot.left(),slot.bottom()-23,slot.width(),21)
+                    p.drawText(caption,Qt.AlignmentFlag.AlignHCenter|Qt.AlignmentFlag.AlignTop,
+                               f"{i+1}. {template.name[:13]}\n{template.width:g}×{template.height:g} мм")
+                if len(dialog.ordered)>count:
+                    slot=QRectF(8+count*slot_w,5,slot_w-gap,self.height()-10)
+                    p.setPen(QColor("#667085"));p.drawText(slot,Qt.AlignmentFlag.AlignCenter,f"+{len(dialog.ordered)-count}\nещё")
+                p.end()
+        ribbon_title=QLabel("Первые этикетки в очереди · порядок шаблонов и размеры");ribbon_title.setObjectName("hint");preview_layout.addWidget(ribbon_title)
+        self.ribbon_preview=RibbonPreview(self);preview_layout.addWidget(self.ribbon_preview)
         self.preview=QPrintPreviewWidget(printer,self);self.preview.setZoomMode(QPrintPreviewWidget.ZoomMode.FitInView);preview_layout.addWidget(self.preview,1)
         # Printer previews can be expensive for large variable-data runs. Coalesce
         # rapid spin-box changes and render only the final requested page set.
@@ -418,10 +446,12 @@ class PrintPreviewDialog(QDialog):
         self._refresh_profile_list()
 
     def _configure_page(self):
-        self.columns=self.owner.label_columns;self.gap=self.owner.column_gap
+        self.columns=1 if getattr(self,"mixed_sizes",False) else self.owner.label_columns
+        self.gap=0.0 if self.mixed_sizes else self.owner.column_gap
         self.rotation=int(self.orientation_combo.currentData() or 0)
-        label_w=self.owner.template.height if self.rotation in (90,270) else self.owner.template.width
-        label_h=self.owner.template.width if self.rotation in (90,270) else self.owner.template.height
+        first_template=self.ordered[0][0] if getattr(self,"ordered",None) else self.owner.template
+        label_w=first_template.height if self.rotation in (90,270) else first_template.width
+        label_h=first_template.width if self.rotation in (90,270) else first_template.height
         self.page_width=label_w*self.columns+self.gap*(self.columns-1)
         self.page_height=label_h
         width_correction=self.width_correction_spin.value()
@@ -484,13 +514,19 @@ class PrintPreviewDialog(QDialog):
         if self.end_spin.value()<self.start_spin.value():
             self.end_spin.blockSignals(True);self.end_spin.setValue(self.start_spin.value());self.end_spin.blockSignals(False)
         self.ordered=self.build_order(self.start_spin.value(),self.end_spin.value(),self.copies_spin.value(),self.continue_check.isChecked(),self.reverse_check.isChecked())
+        sizes={(round(template.width,3),round(template.height,3)) for template,_row in self.ordered}
+        self.mixed_sizes=len(sizes)>1
+        self.columns_button.setEnabled(not self.mixed_sizes)
         self._configure_page()
         pages=max(1,(len(self.ordered)+self.columns-1)//self.columns)
         correction_note=f" · поправка {self.width_correction_spin.value():+.1f} мм" if abs(self.width_correction_spin.value())>.001 else ""
         page_status=(f"Шаблон {self.page_width:.2f} × {self.page_height:.2f} мм · драйверу: {self.driver_page_width:.2f} мм по ширине{correction_note}" if self.media_layout_applied else
                      f"Шаблон {self.page_width:.2f} × {self.page_height:.2f} мм · драйверу: {self.driver_page_width:.2f} мм по ширине{correction_note} · сообщает: {self.effective_page_width:.2f} × {self.effective_page_height:.2f} мм")
-        self.summary.setText(f"Этикеток: {len(self.ordered)}    Страниц: {pages}\nВарианты: {self.start_spin.value()}–{self.end_spin.value()} · копий диапазона: {self.copies_spin.value()}\n{page_status}")
-        self.variation_label.setText(f"{self.available} вариантов доступно")
+        media_note="Разные размеры: по одной этикетке на страницу, формат задаёт каждый шаблон." if self.mixed_sizes else page_status
+        source_unit="строк" if self.owner.rows else "этикеток"
+        self.summary.setText(f"Выбрано: {self.start_spin.value()}–{self.end_spin.value()} {source_unit} включительно\nИтого: {len(self.ordered)} этикеток · {pages} страниц · копий диапазона: {self.copies_spin.value()}\n{media_note}")
+        self.variation_label.setText(f"Доступно {self.available} {source_unit}")
+        self.ribbon_preview.update()
         self._preview_timer.start();self._sync_pages()
 
     def _range_changed(self,*_):self._refresh_job()
@@ -693,12 +729,12 @@ class LabelCanvas(QWidget):
                 else:
                     gy = y0 + float(guide["position"]) * scale
                     p.drawLine(int(x0), int(gy), int(x0 + w), int(gy))
-            if self.alignment_x is not None:
-                gx=x0+self.alignment_x*scale
-                self._draw_alignment_line(p,QPointF(gx,y0),QPointF(gx,y0+h),f"X {self.alignment_x:.3f} мм",QPointF(gx+5,y0+5))
-            if self.alignment_y is not None:
-                gy=y0+self.alignment_y*scale
-                self._draw_alignment_line(p,QPointF(x0,gy),QPointF(x0+w,gy),f"Y {self.alignment_y:.3f} мм",QPointF(x0+5,gy+5))
+        if self.alignment_x is not None:
+            gx=x0+self.alignment_x*scale
+            self._draw_alignment_line(p,QPointF(gx,y0),QPointF(gx,y0+h),f"X {self.alignment_x:.3f} мм",QPointF(gx+5,y0+5))
+        if self.alignment_y is not None:
+            gy=y0+self.alignment_y*scale
+            self._draw_alignment_line(p,QPointF(x0,gy),QPointF(x0+w,gy),f"Y {self.alignment_y:.3f} мм",QPointF(x0+5,gy+5))
         p.restore()
         p.setPen(QColor(MUTED)); p.setFont(QFont("Segoe UI", 9))
         p.drawText(QRectF(x0, y0 + h + 9, w, 20), Qt.AlignmentFlag.AlignLeft,
@@ -1023,11 +1059,22 @@ class LabelCanvas(QWidget):
             ox, oy = self.origin; guide = self.template.guides[self.drag_guide]
             raw = (event.position().x() - ox) / self.scale if guide["orientation"] == "vertical" else (event.position().y() - oy) / self.scale
             limit = self.template.width if guide["orientation"] == "vertical" else self.template.height
+            axis="x" if guide["orientation"]=="vertical" else "y"
+            self.alignment_x=self.alignment_y=None
+            if not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                raw,target=self._snap_guide_position(self.drag_guide,raw,axis)
+                if target is not None:
+                    if axis=="x":self.alignment_x=target
+                    else:self.alignment_y=target
             guide["position"] = round(min(max(raw, 0), limit), 3); self.update(); return
         if self.resize_data is not None and 0 <= self.selected_index < len(self.template.elements) and not self.template.elements[self.selected_index].layer_locked:
             self._resize_selected(event.position()); self.moved.emit(); self.update(); return
         if self.group_drag_start is not None and event.buttons() & Qt.MouseButton.LeftButton:
             start,positions=self.group_drag_start;dx=(event.position().x()-start.x())/self.scale;dy=(event.position().y()-start.y())/self.scale
+            self.alignment_x=self.alignment_y=None
+            if positions and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                dx,self.alignment_x=self._snap_group_axis(positions,dx,"x")
+                dy,self.alignment_y=self._snap_group_axis(positions,dy,"y")
             for index,(start_x,start_y) in positions.items():
                 element=self.template.elements[index]
                 element.x=round(start_x+dx,3);element.y=round(start_y+dy,3)
@@ -1041,7 +1088,9 @@ class LabelCanvas(QWidget):
         proposed_x=round(start_x+dx/self.scale,3)
         proposed_y=round(start_y+dy/self.scale,3)
         self.alignment_x=self.alignment_y=None
-        if self.show_guides and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+        # Guide visibility is only a display option. Snapping remains active when
+        # the red guide lines are hidden; Ctrl temporarily disables it while dragging.
+        if not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
             proposed_x,self.alignment_x=self._snap_axis(proposed_x,el.width,el.height,el.rotation,"x")
             proposed_y,self.alignment_y=self._snap_axis(proposed_y,el.width,el.height,el.rotation,"y")
         el.x,el.y=proposed_x,proposed_y
@@ -1131,11 +1180,57 @@ class LabelCanvas(QWidget):
             oc=other.x+other.width/2 if axis=="x" else other.y+other.height/2
             oe=abs(other.width*math.cos(math.radians(other.rotation)))+abs(other.height*math.sin(math.radians(other.rotation))) if axis=="x" else abs(other.width*math.sin(math.radians(other.rotation)))+abs(other.height*math.cos(math.radians(other.rotation)))
             targets.extend((oc-oe/2,oc,oc+oe/2))
-        best=(.8,position,None)
+        # Use a screen-space tolerance so snapping remains usable at every zoom.
+        tolerance=6.0/max(self.scale,0.01)
+        best=(tolerance,position,None)
         for own_anchor in own:
             for target in targets:
                 delta=target-own_anchor
                 if abs(delta)<best[0]:best=(abs(delta),position+delta,target)
+        return (round(best[1],3),best[2]) if best[2] is not None else (position,None)
+
+    def _snap_group_axis(self,positions,delta,axis):
+        """Snap a dragged selection as one bounding box to other objects/guides."""
+        moving=set(positions)
+        bounds=[]
+        for index,(x,y) in positions.items():
+            element=self.template.elements[index]
+            w=abs(element.width*math.cos(math.radians(element.rotation)))+abs(element.height*math.sin(math.radians(element.rotation)))
+            h=abs(element.width*math.sin(math.radians(element.rotation)))+abs(element.height*math.cos(math.radians(element.rotation)))
+            bounds.append((x+element.width/2-w/2,y+element.height/2-h/2,
+                           x+element.width/2+w/2,y+element.height/2+h/2))
+        if not bounds:return delta,None
+        lo=min(box[0 if axis=="x" else 1] for box in bounds)+delta
+        hi=max(box[2 if axis=="x" else 3] for box in bounds)+delta
+        own=(lo,(lo+hi)/2,hi);targets=[]
+        for guide in self.template.guides:
+            if (axis=="x" and guide["orientation"]=="vertical") or (axis=="y" and guide["orientation"]=="horizontal"):
+                targets.append(float(guide["position"]))
+        for index,other in enumerate(self.template.elements):
+            if index in moving:continue
+            center=(other.x+other.width/2) if axis=="x" else (other.y+other.height/2)
+            extent=(abs(other.width*math.cos(math.radians(other.rotation)))+abs(other.height*math.sin(math.radians(other.rotation)))) if axis=="x" else (abs(other.width*math.sin(math.radians(other.rotation)))+abs(other.height*math.cos(math.radians(other.rotation))))
+            targets.extend((center-extent/2,center,center+extent/2))
+        tolerance=6.0/max(self.scale,.01);best=(tolerance,delta,None)
+        for anchor in own:
+            for target in targets:
+                correction=target-anchor
+                if abs(correction)<best[0]:best=(abs(correction),delta+correction,target)
+        return (round(best[1],3),best[2]) if best[2] is not None else (delta,None)
+
+    def _snap_guide_position(self,guide_index,position,axis):
+        guide=self.template.guides[guide_index];targets=[]
+        for index,other in enumerate(self.template.guides):
+            if index!=guide_index and other["orientation"]==guide["orientation"]:
+                targets.append(float(other["position"]))
+        for element in self.template.elements:
+            center=element.x+element.width/2 if axis=="x" else element.y+element.height/2
+            extent=(abs(element.width*math.cos(math.radians(element.rotation)))+abs(element.height*math.sin(math.radians(element.rotation)))) if axis=="x" else (abs(element.width*math.sin(math.radians(element.rotation)))+abs(element.height*math.cos(math.radians(element.rotation))))
+            targets.extend((center-extent/2,center,center+extent/2))
+        tolerance=6.0/max(self.scale,.01);best=(tolerance,position,None)
+        for target in targets:
+            delta=target-position
+            if abs(delta)<best[0]:best=(abs(delta),target,target)
         return (round(best[1],3),best[2]) if best[2] is not None else (position,None)
 
     @staticmethod
@@ -1567,6 +1662,8 @@ class RasterCropDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    templateClosing = Signal(object)
+
     def __init__(self, initial_template: LabelTemplate | None = None, initial_path: Path | None = None, editor_only: bool = False):
         super().__init__()
         self.setWindowTitle(APP)
@@ -1579,6 +1676,7 @@ class MainWindow(QMainWindow):
         self.table_keys: list[str] = []
         self.selected_file = ""
         self.template_path: Path | None = initial_path
+        self.active_template_identity="__current__"
         self.editor_only=editor_only
         self.object_clipboard: Element | None=None
         self.object_clipboard_paste_count=0
@@ -1620,20 +1718,20 @@ class MainWindow(QMainWindow):
         self.title_label.setStyleSheet("font-weight:700; letter-spacing:1px; color:#263243; padding-right:25px")
         toolbar.addWidget(self.title_label)
         toolbar_buttons = [
-            ("Новый", self.new_template, "＋", "Ctrl+N"),
-            ("Открыть", self.open_template, "▱", "Ctrl+O"),
-            ("Сохранить", self.save_template, "▣", "Ctrl+S"),
-            ("Сохранить как", self.save_template_as, "▣+", "Ctrl+Shift+S"),
+            ("Новый проект", self.new_template, "＋", "Ctrl+N"),
+            ("Открыть проект", self.open_template, "▱", "Ctrl+O"),
+            ("Сохранить проект", self.save_template, "▣", "Ctrl+S"),
+            ("Сохранить проект как", self.save_template_as, "▣+", "Ctrl+Shift+S"),
             ("Фон", self.set_background, "◐", "Цвет фона"),
             ("Фон этикетки…", self.set_background_image, "▧", "Добавить изображение-подложку для редактора; на печать оно не выводится"),
             ("⟲", self.rotate_label_ccw, "↶", "Повернуть этикетку против часовой стрелки"),
             ("⟳", self.rotate_label_cw, "↷", "Повернуть этикетку по часовой стрелке"),
-            ("Шаблоны тиража", self.configure_composition, "▦", "Порядок и редактирование шаблонов в тираже"),
+            ("Шаблоны проекта", self.configure_composition, "▦", "Размеры, содержимое и порядок шаблонов в тираже"),
             ("Колонки ленты", self.configure_column_layout, "▤", "Разделить печатную область на физические колонки"),
             ("Печать", self.print_labels, "⎙", "Ctrl+P"),
         ]
         for text, callback, glyph, tip in toolbar_buttons:
-            if self.editor_only and text in ("Печать","Шаблоны тиража","Колонки ленты"):continue
+            if self.editor_only and text in ("Печать","Шаблоны проекта","Колонки ленты"):continue
             b = QPushButton(text); b.setIcon(self.glyph_icon(glyph)); b.setToolTip(tip); b.clicked.connect(callback); toolbar.addWidget(b)
         self._build_menus()
 
@@ -1648,8 +1746,10 @@ class MainWindow(QMainWindow):
         self.layer_up_btn=QPushButton("↑");self.layer_up_btn.setToolTip("Поднять слой выше");self.layer_up_btn.clicked.connect(lambda:self.move_layer(1))
         self.layer_down_btn=QPushButton("↓");self.layer_down_btn.setToolTip("Опустить слой ниже");self.layer_down_btn.clicked.connect(lambda:self.move_layer(-1))
         self.layer_lock_btn=QPushButton("🔒");self.layer_lock_btn.setToolTip("Заблокировать или разблокировать выбранный объект");self.layer_lock_btn.clicked.connect(self.toggle_layer_lock)
+        self.merge_text_btn=QPushButton("Объединить текстовые части");self.merge_text_btn.setToolTip("Собрать выделенные текстовые объекты в один");self.merge_text_btn.setEnabled(False);self.merge_text_btn.clicked.connect(self.merge_selected_text)
         for button in (self.layer_up_btn,self.layer_down_btn,self.layer_lock_btn):layer_controls.addWidget(button)
         ll.addLayout(layer_controls)
+        ll.addWidget(self.merge_text_btn)
         duplicate_button=QPushButton("Дублировать объект");duplicate_button.setToolTip("Создать копию выбранного объекта со всеми его данными (Ctrl+D)");duplicate_button.clicked.connect(self.duplicate_selected_object);ll.addWidget(duplicate_button)
         add_title=QLabel("Добавить элемент");add_title.setStyleSheet("font-weight:600;color:#465266;padding-top:4px");ll.addWidget(add_title)
         self.add_buttons = QGridLayout(); self.add_buttons.setContentsMargins(0,0,0,0); self.add_buttons.setHorizontalSpacing(6); self.add_buttons.setVerticalSpacing(5)
@@ -1675,7 +1775,8 @@ class MainWindow(QMainWindow):
         self.editor_tabs.addTab(self.canvas,Path(self.template_path).stem if self.template_path else self.template.name)
         self.document={"template":self.template,"canvas":self.canvas,"path":self.template_path,
                        "composition":self.composition_blocks,"columns":self.label_columns,"gap":self.column_gap,
-                       "undo":[],"redo":[],"last":None,"saved":None,"dirty":False}
+                       "active_template_id":self.active_template_identity,
+                       "undo":[],"redo":[],"last":None,"saved":None,"dirty":False,"data_dirty":False}
         self.documents.append(self.document)
         self.document["last"]=self._snapshot_document()
         if self.template_path:self.document["saved"]=self.document["last"]
@@ -1683,6 +1784,14 @@ class MainWindow(QMainWindow):
         self.editor_tabs.setCornerWidget(new_tab_button,Qt.Corner.TopRightCorner)
         center = QFrame(); center.setObjectName("panel"); cl = QVBoxLayout(center)
         top = QHBoxLayout(); top.addWidget(self.section("ХОЛСТ ЭТИКЕТКИ")); top.addStretch()
+        top.addWidget(QLabel("Шаблон:"));self.template_combo=QComboBox();self.template_combo.setMinimumWidth(210);self.template_combo.setToolTip("Переключить шаблон проекта на этом холсте")
+        self.template_combo.currentIndexChanged.connect(self._template_combo_changed)
+        self.template_prev_button=QToolButton();self.template_prev_button.setText("‹");self.template_prev_button.setToolTip("Предыдущий шаблон · Ctrl+PageUp");self.template_prev_button.clicked.connect(lambda:self._cycle_template(-1))
+        self.template_next_button=QToolButton();self.template_next_button.setText("›");self.template_next_button.setToolTip("Следующий шаблон · Ctrl+PageDown");self.template_next_button.clicked.connect(lambda:self._cycle_template(1))
+        self.template_position_label=QLabel("1 / 1");self.template_position_label.setMinimumWidth(34);self.template_position_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        top.addWidget(self.template_prev_button);top.addWidget(self.template_combo);top.addWidget(self.template_next_button);top.addWidget(self.template_position_label)
+        QShortcut(QKeySequence("Ctrl+PageUp"),self,activated=lambda:self._cycle_template(-1))
+        QShortcut(QKeySequence("Ctrl+PageDown"),self,activated=lambda:self._cycle_template(1))
         self.grid_btn = QPushButton("Сетка"); self.grid_btn.setIcon(self.glyph_icon("▦")); self.grid_btn.setCheckable(True); self.grid_btn.setChecked(True); self.grid_btn.clicked.connect(self.toggle_grid)
         self.guides_btn = QPushButton("Направляющие"); self.guides_btn.setIcon(self.glyph_icon("┆")); self.guides_btn.setToolTip("Перетаскивайте линии мышью; удаление — правая кнопка мыши"); self.guides_btn.setCheckable(True); self.guides_btn.setChecked(True); self.guides_btn.clicked.connect(self.toggle_guides)
         add_v = QPushButton("＋ V"); add_v.setIcon(self.glyph_icon("↕")); add_v.setToolTip("Добавить вертикальную направляющую"); add_v.clicked.connect(lambda: self.add_guide("vertical"))
@@ -1841,7 +1950,7 @@ class MainWindow(QMainWindow):
         self.resizeDocks([self.objects_dock,self.properties_dock],[300,350],Qt.Orientation.Horizontal)
         self.resizeDocks([self.data_dock,self.preview_dock],[240,240],Qt.Orientation.Vertical)
         self.resizeDocks([self.data_dock,self.preview_dock],[900,300],Qt.Orientation.Horizontal)
-        self.refresh_object_list(); self.select_element(0)
+        self._refresh_template_selector();self.refresh_object_list(); self.select_element(0)
         self.update_preview()
 
     def _create_dock(self,title,widget,name):
@@ -1878,9 +1987,58 @@ class MainWindow(QMainWindow):
         canvas.moved.connect(self.refresh_print_preview)
         canvas.elementDoubleClicked.connect(self.edit_element_value)
 
+    @staticmethod
+    def _composition_identity(block):
+        return block.path or "__current__"
+
+    def _refresh_template_selector(self):
+        if not hasattr(self,"template_combo"):return
+        blocks=self.composition_blocks or [CompositionBlock(None,self.template,1)]
+        unique=[];seen=set()
+        for block in blocks:
+            identity=self._composition_identity(block)
+            if identity in seen:continue
+            seen.add(identity);unique.append(block)
+        self.template_combo.blockSignals(True);self.template_combo.clear()
+        for block in unique:
+            identity=self._composition_identity(block)
+            self.template_combo.addItem(f"{block.template.name} · {block.template.width:g} × {block.template.height:g} мм",identity)
+        index=self.template_combo.findData(self.active_template_identity)
+        index=max(0,index);self.template_combo.setCurrentIndex(index);self.template_combo.blockSignals(False)
+        self.template_position_label.setText(f"{index+1} / {max(1,len(unique))}")
+        self.template_prev_button.setEnabled(len(unique)>1);self.template_next_button.setEnabled(len(unique)>1)
+
+    def _cycle_template(self,step):
+        count=self.template_combo.count()
+        if count<2:return
+        self.template_combo.setCurrentIndex((self.template_combo.currentIndex()+step)%count)
+
+    def _template_combo_changed(self,index):
+        identity=self.template_combo.itemData(index)
+        if identity:self._activate_template_identity(str(identity),show_canvas=False)
+
+    def _activate_template_identity(self,identity,show_canvas=False):
+        block=next((item for item in self.composition_blocks if self._composition_identity(item)==identity),None)
+        if block is None:return
+        self.active_template_identity=identity;self.template=block.template
+        if self.document:
+            self.document["template"]=self.template;self.document["active_template_id"]=identity
+        self.canvas.template=self.template;self.canvas.selected_index=0 if self.template.elements else -1
+        self.canvas.selected_indices={self.canvas.selected_index} if self.canvas.selected_index>=0 else set()
+        self.canvas.reset_view()
+        for control,value in ((self.label_w,self.template.width),(self.label_h,self.template.height),(self.grid_size,self.template.grid)):
+            control.blockSignals(True);control.setValue(value);control.blockSignals(False)
+        self._refresh_template_selector();self.refresh_object_list();self.select_element(self.canvas.selected_index)
+        self.canvas.update();self.update_preview()
+        if show_canvas:
+            index=self.editor_tabs.indexOf(self.canvas)
+            if index>=0:self.editor_tabs.setCurrentIndex(index)
+        self.schedule_history_change()
+
     def _snapshot_document(self):
         composition=[{"path":block.path,"copies":block.copies,"template":asdict(block.template)} for block in self.composition_blocks]
         return json.dumps({"template":asdict(self.template),"composition":composition,
+                           "active_template_id":self.active_template_identity,
                            "columns":self.label_columns,"gap":self.column_gap},ensure_ascii=False,sort_keys=True)
 
     def schedule_history_change(self):
@@ -1896,25 +2054,28 @@ class MainWindow(QMainWindow):
             doc["undo"].append(previous)
             del doc["undo"][:-100]
         doc["redo"].clear();doc["last"]=current
-        doc["template"]=self.template;doc["composition"]=self.composition_blocks
+        doc["template"]=self.template;doc["composition"]=self.composition_blocks;doc["active_template_id"]=self.active_template_identity
         doc["columns"]=self.label_columns;doc["gap"]=self.column_gap
-        doc["dirty"]=current!=doc.get("saved")
+        doc["dirty"]=current!=doc.get("saved") or bool(doc.get("data_dirty"))
         self._update_tab_title(doc)
 
     def _restore_document_snapshot(self,snapshot):
         data=json.loads(snapshot)
-        self.template=self._template_from_data(data["template"])
-        self.document["template"]=self.template
+        root_template=self._template_from_data(data["template"])
+        self.composition_blocks=[CompositionBlock(item.get("path"),self._template_from_data(item["template"]),int(item.get("copies",1))) for item in data.get("composition",[])] or [CompositionBlock(None,root_template,1)]
+        self.active_template_identity=data.get("active_template_id","__current__")
+        active=next((block for block in self.composition_blocks if self._composition_identity(block)==self.active_template_identity),None)
+        self.template=active.template if active else root_template
+        self.document["template"]=self.template;self.document["active_template_id"]=self.active_template_identity
         self.canvas=self.document["canvas"];self.canvas.template=self.template
-        self.composition_blocks=[CompositionBlock(item.get("path"),self._template_from_data(item["template"]),int(item.get("copies",1))) for item in data.get("composition",[])] or [CompositionBlock(None,self.template,1)]
         self.document["composition"]=self.composition_blocks
         self.label_columns=int(data.get("columns",1));self.column_gap=float(data.get("gap",0))
         self.document["columns"]=self.label_columns;self.document["gap"]=self.column_gap
         self.canvas.selected_index=min(max(0,self.canvas.selected_index),len(self.template.elements)-1)
         for spin,value in ((self.label_w,self.template.width),(self.label_h,self.template.height),(self.grid_size,self.template.grid)):
             spin.blockSignals(True);spin.setValue(value);spin.blockSignals(False)
-        self.refresh_object_list();self.select_element(self.canvas.selected_index);self.canvas.update();self.update_preview()
-        self.document["last"]=snapshot;self.document["dirty"]=snapshot!=self.document.get("saved");self._update_tab_title(self.document)
+        self._refresh_template_selector();self.refresh_object_list();self.select_element(self.canvas.selected_index);self.canvas.update();self.update_preview()
+        self.document["last"]=snapshot;self.document["dirty"]=snapshot!=self.document.get("saved") or bool(self.document.get("data_dirty"));self._update_tab_title(self.document)
 
     def undo_document(self):
         self.history_timer.stop();self._commit_history_change()
@@ -1932,42 +2093,76 @@ class MainWindow(QMainWindow):
         title=Path(path).stem if path else doc["template"].name
         self.editor_tabs.setTabText(index,title+(" •" if doc.get("dirty") else ""))
 
-    def add_document_tab(self,template,path=None):
+    def add_document_tab(self,template,path=None,composition=None,active_template_id=None):
         path=Path(path) if path else None
+        composition=composition or [CompositionBlock(None,template,1)]
+        if active_template_id is None:
+            matching=next((block for block in composition if block.template is template),None)
+            active_template_id=self._composition_identity(matching) if matching else self._composition_identity(composition[0])
+        active_block=next((block for block in composition if self._composition_identity(block)==active_template_id),None)
+        if active_block:template=active_block.template
         canvas=LabelCanvas(template);self._connect_canvas(canvas)
         canvas.selected_index=0 if template.elements else -1
         canvas.selected_indices={canvas.selected_index} if canvas.selected_index>=0 else set()
         doc={"template":template,"canvas":canvas,"path":path,
-             "composition":[CompositionBlock(None,template,1)],
+             "composition":composition,
+             "active_template_id":active_template_id,
              "columns":int(template.print_settings.get("columns",self.settings.value("label_columns",1))),
              "gap":float(template.print_settings.get("column_gap",self.settings.value("column_gap",0.0))),
-             "undo":[],"redo":[],"last":None,"saved":None,"dirty":False}
+             "undo":[],"redo":[],"last":None,"saved":None,"dirty":False,"data_dirty":False}
         self.documents.append(doc)
         tab_index=len(self.documents)-1
         self.editor_tabs.insertTab(tab_index,canvas,Path(path).stem if path else template.name)
-        doc["last"]=self._snapshot_for_doc(template,doc["composition"],doc["columns"],doc["gap"])
+        doc["last"]=self._snapshot_for_doc(template,doc["composition"],doc["columns"],doc["gap"],active_template_id)
         if path:doc["saved"]=doc["last"]
         self.editor_tabs.setCurrentIndex(len(self.documents)-1)
 
+    def _restore_project_data(self,project_data):
+        if not isinstance(project_data,dict):project_data={}
+        self.headers=list(project_data.get("headers",[]));self.table_keys=list(project_data.get("keys",self.headers))
+        self.rows=[dict(row) for row in project_data.get("rows",[])];self.selected_file=str(project_data.get("source",""))
+        if self.document:self.document["data_dirty"]=False
+        self.file_label.setText(Path(self.selected_file).name if self.selected_file else "Файл не выбран")
+        self.detach_btn.setEnabled(bool(self.rows));self.from_spin.setEnabled(bool(self.rows))
+        self.field_combo.blockSignals(True);self.field_combo.clear();self.field_combo.addItem("Вручную","");self.field_combo.addItem("Нумерация тиража","SEQ")
+        for header,key in zip(self.headers,self.table_keys):
+            if key!="_PDF_KIND":self.field_combo.addItem(header,key)
+        self.field_combo.blockSignals(False)
+        self.table.blockSignals(True);self.table.setAlternatingRowColors(True);self.table.setColumnCount(len(self.table_keys))
+        self.table.setHorizontalHeaderLabels(self.headers);self.table.setRowCount(len(self.rows))
+        for row_index,row in enumerate(self.rows):
+            for column,key in enumerate(self.table_keys):
+                value=row.get(key,"")
+                if key=="_PDF_KIND":value="Коробочная" if value=="box" else "Товарная"
+                elif key=="PDF_RASTER" and value:value="[растровое изображение]"
+                item=QTableWidgetItem(str(value))
+                if key in ("_PDF_KIND","PDF_RASTER"):item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(row_index,column,item)
+        self.table.blockSignals(False)
+        self.from_spin.setMaximum(max(1,len(self.rows)));self.count_spin.setMaximum(max(1,len(self.rows)))
+        self.from_spin.setValue(1)
+        if self.rows:self.count_spin.setValue(len(self.rows))
+        self.update_preview()
+
     @staticmethod
-    def _snapshot_for_doc(template,composition,columns,gap):
+    def _snapshot_for_doc(template,composition,columns,gap,active_template_id="__current__"):
         blocks=[{"path":block.path,"copies":block.copies,"template":asdict(block.template)} for block in composition]
-        return json.dumps({"template":asdict(template),"composition":blocks,"columns":columns,"gap":gap},ensure_ascii=False,sort_keys=True)
+        return json.dumps({"template":asdict(template),"composition":blocks,"active_template_id":active_template_id,"columns":columns,"gap":gap},ensure_ascii=False,sort_keys=True)
 
     def activate_document(self,index):
         if not (0<=index<len(self.documents)):return
         if self.document:
             self.history_timer.stop();self._commit_history_change()
-            self.document.update(template=self.template,composition=self.composition_blocks,columns=self.label_columns,gap=self.column_gap)
+            self.document.update(template=self.template,composition=self.composition_blocks,active_template_id=self.active_template_identity,columns=self.label_columns,gap=self.column_gap)
         doc=self.documents[index]
         if doc is self.document:return
-        self.document=doc;self.template=doc["template"];self.canvas=doc["canvas"];self.template_path=doc.get("path")
+        self.document=doc;self.template=doc["template"];self.canvas=doc["canvas"];self.template_path=doc.get("path");self.active_template_identity=doc.get("active_template_id","__current__")
         self.composition_blocks=doc["composition"];self.label_columns=doc["columns"];self.column_gap=doc["gap"]
         self.canvas.template=self.template;self.canvas.reset_view()
         for spin,value in ((self.label_w,self.template.width),(self.label_h,self.template.height),(self.grid_size,self.template.grid)):
             spin.blockSignals(True);spin.setValue(value);spin.blockSignals(False)
         self.setWindowTitle(f"{APP} — {Path(self.template_path).stem}" if self.template_path else APP)
-        self.refresh_object_list();self.select_element(self.canvas.selected_index);self.update_preview()
+        self._refresh_template_selector();self.refresh_object_list();self.select_element(self.canvas.selected_index);self.update_preview()
 
     def close_document_tab(self,index):
         if not (0<=index<self.editor_tabs.count()):return
@@ -2010,7 +2205,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self,event):
         if self.document:
             self.history_timer.stop();self._commit_history_change()
-        for doc in list(self.documents):
+        for doc in ([] if self.editor_only else list(self.documents)):
             if not doc.get("dirty"):
                 continue
             name=Path(doc["path"]).stem if doc.get("path") else doc["template"].name
@@ -2025,6 +2220,7 @@ class MainWindow(QMainWindow):
             self.settings.setValue("dock_state",self.saveState())
             self.settings.setValue("window_geometry",self.saveGeometry())
             self.settings.sync()
+        self.templateClosing.emit(self.template)
         super().closeEvent(event)
 
     def _style(self):
@@ -2054,7 +2250,7 @@ class MainWindow(QMainWindow):
     def _build_menus(self):
         bar = self.menuBar()
         file_menu = bar.addMenu("Файл")
-        file_actions=(("Новый шаблон", "Ctrl+N", self.new_template), ("Открыть шаблон…", "Ctrl+O", self.open_template), ("Сохранить шаблон", "Ctrl+S", self.save_template), ("Сохранить шаблон как…", "Ctrl+Shift+S", self.save_template_as))
+        file_actions=(("Новый проект", "Ctrl+N", self.new_template), ("Открыть проект / шаблон…", "Ctrl+O", self.open_template), ("Сохранить проект", "Ctrl+S", self.save_template), ("Сохранить проект как…", "Ctrl+Shift+S", self.save_template_as))
         if not self.editor_only:file_actions+=(("Печать тиража…", "Ctrl+P", self.print_labels),)
         for title, key, callback in file_actions:
             action = QAction(title, self); action.setShortcut(QKeySequence(key)); action.triggered.connect(callback); file_menu.addAction(action)
@@ -2147,6 +2343,10 @@ class MainWindow(QMainWindow):
         if editable:
             edit=menu.addAction("Изменить данные…")
             edit.triggered.connect(lambda:self._edit_selected_element_values(editable))
+        text_parts=[element for element in selected if element.kind=="text"]
+        if len(text_parts)>1:
+            menu.addAction("Объединить текстовые части",self.merge_selected_text)
+        if editable:
             properties=menu.addAction("Открыть свойства")
             properties.triggered.connect(lambda:self.property_tabs.setCurrentIndex(0))
             menu.addSeparator()
@@ -2302,7 +2502,7 @@ class MainWindow(QMainWindow):
         return rendered.copy(x,y,w,h)
 
     @classmethod
-    def _pdf_decode_codes(cls,document,page,area,page_cache=None,progress_callback=None):
+    def _pdf_decode_codes(cls,document,page,area,page_cache=None,progress_callback=None,fast=False):
         zxingcpp=_zxingcpp
         if zxingcpp is None:
             hint="В каталоге проекта выполните `uv sync`, затем запустите приложение командой `uv run main.py`." if sys.platform.startswith("linux") else "Переустановите приложение из актуальной сборки."
@@ -2345,6 +2545,7 @@ class MainWindow(QMainWindow):
                             if duplicate is None:found.append({"kind":kind,"text":value,"rect":rect,"barcode_type":barcode_type})
                             elif len(value.replace("<GS>",""))>len(duplicate["text"].replace("<GS>","")):
                                 duplicate.update(text=value,rect=rect,barcode_type=barcode_type)
+                    if fast and found:break
                 if scan_errors and not found:
                     raise RuntimeError(f"Не удалось запустить распознавание DataMatrix в PDF: {scan_errors[-1]}")
                 all_codes=sorted(found,key=lambda code:(code["rect"].top(),code["rect"].left()))
@@ -2522,6 +2723,7 @@ class MainWindow(QMainWindow):
         enabled = 0 <= index < len(self.template.elements)
         el = self.template.elements[index] if enabled else None
         selected=[self.template.elements[i] for i in self.canvas.selected_indices if 0<=i<len(self.template.elements)]
+        self.merge_text_btn.setEnabled(sum(item.kind=="text" for item in selected)>1)
         movable=any(not item.layer_locked for item in selected) if selected else enabled and not el.layer_locked
         self.align_panel.setEnabled(movable)
         for w in (self.x_spin,self.y_spin,self.w_spin,self.h_spin,self.rotation_spin):w.setEnabled(movable)
@@ -2595,6 +2797,27 @@ class MainWindow(QMainWindow):
 
     def selected_elements(self):
         return [self.template.elements[i] for i in sorted(self.canvas.selected_indices) if 0<=i<len(self.template.elements)]
+
+    def merge_selected_text(self):
+        indices=sorted(i for i in self.canvas.selected_indices if 0<=i<len(self.template.elements)
+                       and self.template.elements[i].kind=="text")
+        if len(indices)<2:return
+        parts=[self.template.elements[i] for i in indices]
+        ordered=sorted(parts,key=lambda item:(item.y,item.x))
+        chunks=[];previous=None
+        for item in ordered:
+            separator="" if previous is None else ("\n" if abs(item.y-previous.y)>max(1.0,min(item.height,previous.height)*.45) else " ")
+            chunks.append(separator+item.value);previous=item
+        left=min(item.x for item in parts);top=min(item.y for item in parts)
+        right=max(item.x+item.width for item in parts);bottom=max(item.y+item.height for item in parts)
+        merged=Element(**asdict(parts[0]));merged.x=round(left,3);merged.y=round(top,3)
+        merged.width=round(max(.1,right-left),3);merged.height=round(max(.1,bottom-top),3)
+        merged.value="".join(chunks);merged.rotation=parts[0].rotation if all(item.rotation==parts[0].rotation for item in parts) else 0
+        first=indices[0]
+        self.template.elements=[item for index,item in enumerate(self.template.elements) if index not in set(indices)]
+        self.template.elements.insert(first,merged)
+        self.canvas.selected_index=first;self.canvas.selected_indices={first}
+        self.refresh_object_list();self.select_element(first);self.canvas.update();self.refresh_print_preview()
 
     def refresh_properties(self):
         el=self.selected_element()
@@ -2728,7 +2951,9 @@ class MainWindow(QMainWindow):
         self.canvas.preview_row=row; self.canvas.update()
         if hasattr(self,"preview_label"):
             total=len(self.rows[max(0,self.from_spin.value()-1):max(0,self.from_spin.value()-1)+self.count_spin.value()]) if self.rows else self.count_spin.value()
-            source=f"CSV/XLSX · строка {row_index+1}" if self.rows and row_index<len(self.rows) else "Нумерация без файла данных"
+            source=(f"PDF · страница {row_index+1}" if self.rows and str(self.selected_file).lower().endswith(".pdf")
+                    else f"CSV/XLSX · строка {row_index+1}" if self.rows and row_index<len(self.rows)
+                    else "Нумерация без файла данных")
             self.preview_counter.setText(f"{variant+1} / {total}")
             template=self.template_for_print_index(variant)
             self.preview_label.setText(f"{source}\nШаблон: {template.name}\nНомер {{SEQ}}: {row['_SEQ']}")
@@ -2885,6 +3110,7 @@ class MainWindow(QMainWindow):
             progress=QProgressDialog("Подготовка PDF…","",0,page_count,self);progress.setCancelButton(None);progress.setWindowModality(Qt.WindowModality.ApplicationModal);progress.setMinimumDuration(0);progress.setAutoClose(False);progress.setAutoReset(False);progress.show();QApplication.processEvents()
             pages,xs,ys=self._pdf_text_anchors(document,progress)
             if not xs or not ys:
+                if self._import_pdf_page_variants(path,document,progress):return
                 QMessageBox.warning(self,"Не найдена сетка этикеток","Не удалось найти повторяющиеся заголовки этикеток в текстовом слое PDF. Отдельную область можно добавить через инструмент «Элемент PDF».");return
             first_page=next(i for i,page in enumerate(pages) if page);page_size=document.pagePointSize(first_page)
             xp=sorted(b-a for a,b in zip(xs,xs[1:]));yp=sorted(b-a for a,b in zip(ys,ys[1:]))
@@ -3029,6 +3255,118 @@ class MainWindow(QMainWindow):
             if progress:progress.close()
             document.close()
 
+    def _import_pdf_page_variants(self,path,document,progress):
+        """Extract separate editable text/code objects from page-based variants."""
+        page_count=document.pageCount()
+        if page_count<2:return False
+        kinds=[];page_kinds=[];variant_sizes={};runs=[];previous=None;run=0
+        for page_index in range(page_count):
+            text=document.getAllText(page_index).text()
+            kind="box" if re.search(r"\bBOX\s*\d+\b",text,re.IGNORECASE) else "item"
+            size=document.pagePointSize(page_index)
+            if size.width()<=0 or size.height()<=0:return False
+            if kind not in kinds:kinds.append(kind)
+            variant_sizes.setdefault(kind,(size.width()*25.4/72,size.height()*25.4/72))
+            page_kinds.append(kind)
+            if previous is None:previous=kind;run=1
+            elif kind==previous:run+=1
+            else:runs.append((previous,run));previous=kind;run=1
+            if progress:
+                progress.setLabelText(f"Определение вариантов PDF · {page_index+1} из {page_count}")
+                progress.setValue(page_index);QApplication.processEvents()
+        if previous is not None:runs.append((previous,run))
+        if len(kinds)<2:return False
+        for period in range(1,len(runs)):
+            if len(runs)%period==0 and all(runs[index]==runs[index%period] for index in range(len(runs))):
+                runs=runs[:period];break
+
+        text_descriptors={};code_descriptors={};records=[];page_cache={}
+        code_names={"qr":"QR_CODE","datamatrix":"DATA_MATRIX","barcode":"BARCODE"}
+        for page_index,kind in enumerate(page_kinds):
+            if progress:
+                progress.setLabelText(f"Распознавание объектов PDF · {page_index+1} из {page_count}")
+                progress.setValue(page_count+page_index);QApplication.processEvents()
+            size=document.pagePointSize(page_index);area=QRectF(0,0,size.width(),size.height())
+            lines=self._pdf_region_text_lines(document,page_index,area)
+            codes=self._pdf_decode_codes(document,page_index,area,page_cache,fast=True)
+            editable_lines=[line for line in lines if not any(code["rect"].contains(
+                QPointF(line["x"]+line["width"]/2,line["y"]+line["height"]/2)) for code in codes)]
+            if kind not in text_descriptors or (not text_descriptors[kind] and editable_lines):
+                text_descriptors[kind]=[{"key":f"PDF_TEXT_{i+1:02d}",**line} for i,line in enumerate(editable_lines)]
+            if kind not in code_descriptors or (not code_descriptors[kind] and codes):
+                slots=[]
+                for code_kind in ("qr","datamatrix","barcode"):
+                    matching=[code for code in codes if code["kind"]==code_kind]
+                    for slot,code in enumerate(matching):
+                        slots.append({"kind":code_kind,"slot":slot,"key":code_names[code_kind]+(f"_{slot+1:02d}" if slot else ""),
+                                      "rect":code["rect"],"barcode_type":code.get("barcode_type","Code 128")})
+                code_descriptors[kind]=slots
+            row={"_PDF_KIND":kind};available=list(editable_lines)
+            for descriptor in text_descriptors[kind]:
+                best=min(available,key=lambda line:abs(line["x"]-descriptor["x"])+2*abs((line["y"]+line["height"])-(descriptor["y"]+descriptor["height"]))) if available else None
+                if best and abs((best["y"]+best["height"])-(descriptor["y"]+descriptor["height"]))<max(3,descriptor["height"]*.5):
+                    row[descriptor["key"]]=best["text"];available.remove(best)
+                else:row[descriptor["key"]]=""
+            for slot in code_descriptors[kind]:
+                matching=[code for code in codes if code["kind"]==slot["kind"]]
+                row[slot["key"]]=matching[slot["slot"]]["text"] if slot["slot"]<len(matching) else ""
+            records.append(row)
+            if progress:progress.setValue(page_count+page_index+1);QApplication.processEvents()
+
+        scale=25.4/72
+        templates={}
+        for kind in kinds:
+            elements=[];native_width=variant_sizes[kind][0]
+            for item in text_descriptors[kind]:
+                x=max(0,item["x"]*scale);y=max(0,item["y"]*scale)
+                w=min(max(.5,item["width"]*scale),max(.5,native_width-x));h=max(.5,item["height"]*scale)
+                elements.append(Element(kind="text",x=round(x,3),y=round(y,3),width=round(w,3),height=round(h,3),
+                    value="{"+item["key"]+"}",font_size=max(3,round(item["height"]*.88,1))))
+            for slot in code_descriptors[kind]:
+                rect=slot["rect"]
+                elements.append(Element(kind=slot["kind"],x=round(max(0,rect.x()*scale),3),y=round(max(0,rect.y()*scale),3),
+                    width=round(max(2,rect.width()*scale),3),height=round(max(2,rect.height()*scale),3),value="{"+slot["key"]+"}",
+                    gs1=slot["kind"]=="datamatrix",barcode_type=slot["barcode_type"],
+                    hri_position="hidden" if slot["kind"]=="barcode" else "bottom"))
+            name="Коробочная этикетка" if kind=="box" else "Товарная этикетка"
+            native_width,native_height=variant_sizes[kind]
+            templates[kind]=LabelTemplate(name=name,width=native_width,height=native_height,elements=elements)
+        self.add_document_tab(templates[kinds[0]])
+        blocks=[]
+        for kind,count in runs:
+            identity=None if kind==kinds[0] else f"__pdf_variant_{kind}__"
+            block=CompositionBlock(identity,templates[kind],count);block._variant=kind;blocks.append(block)
+        self.composition_blocks=blocks
+        if self.document:self.document["composition"]=blocks
+        self.active_template_identity=self._composition_identity(blocks[0])
+        if self.document:self.document["active_template_id"]=self.active_template_identity
+        self._refresh_template_selector();self._activate_template_identity(self.active_template_identity)
+        keys=["_PDF_KIND"]
+        for kind in kinds:
+            for item in text_descriptors[kind]+code_descriptors[kind]:
+                if item["key"] not in keys:keys.append(item["key"])
+        headers=["Вариант"]
+        for key in keys[1:]:
+            if key.startswith("PDF_TEXT_"):headers.append("Текст "+key.rsplit("_",1)[-1])
+            elif key.startswith("DATA_MATRIX"):headers.append("DataMatrix"+(" "+key.rsplit("_",1)[-1] if key.endswith(tuple("0123456789")) else ""))
+            elif key.startswith("BARCODE"):headers.append("Штрихкод"+(" "+key.rsplit("_",1)[-1] if key.endswith(tuple("0123456789")) else ""))
+            elif key.startswith("QR_CODE"):headers.append("QR"+(" "+key.rsplit("_",1)[-1] if key.endswith(tuple("0123456789")) else ""))
+        self.headers=headers;self.table_keys=keys;self.rows=records;self.selected_file=path
+        self.file_label.setText(Path(path).name);self.detach_btn.setEnabled(True);self.from_spin.setEnabled(True)
+        self.field_combo.blockSignals(True);self.field_combo.clear();self.field_combo.addItem("Вручную","");self.field_combo.addItem("Нумерация тиража","SEQ")
+        for header,key in zip(headers[1:],keys[1:]):self.field_combo.addItem(header,key)
+        self.field_combo.blockSignals(False)
+        self.table.blockSignals(True);self.table.setAlternatingRowColors(True);self.table.setColumnCount(len(keys));self.table.setHorizontalHeaderLabels(headers);self.table.setRowCount(len(records))
+        for index,row in enumerate(records):
+            for column,key in enumerate(keys):
+                value=("Коробочная" if row.get(key)=="box" else "Товарная" if key=="_PDF_KIND" else row.get(key,""))
+                self.table.setItem(index,column,QTableWidgetItem(value))
+        self.table.blockSignals(False)
+        self.from_spin.setMaximum(len(records));self.count_spin.setMaximum(len(records));self.count_spin.setValue(len(records));self.from_spin.setValue(1);self.preview_variant_spin.setValue(1)
+        self.select_element(0);self.update_preview();self.refresh_print_preview()
+        self.status.setText(f"Из PDF извлечены отдельные объекты · страниц: {len(records)} · шаблонов: {len(kinds)}")
+        return True
+
     def _table_cell_changed(self,row_index,column):
         if not (0<=row_index<len(self.rows) and 0<=column<len(self.table_keys)):return
         item=self.table.item(row_index,column)
@@ -3036,6 +3374,8 @@ class MainWindow(QMainWindow):
         key=self.table_keys[column]
         if key=="PDF_RASTER":return
         self.rows[row_index][key]=item.text()
+        if self.document:
+            self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
         self.update_preview();self.refresh_print_preview()
 
     def load_data(self):
@@ -3045,6 +3385,8 @@ class MainWindow(QMainWindow):
             dialog=ImportOptionsDialog(path,self)
             if dialog.exec()!=QDialog.DialogCode.Accepted:return
             self.headers=list(dialog.headers);self.table_keys=list(dialog.headers); self.rows=[dict(row) for row in dialog.rows]
+            if self.document:
+                self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
             self.selected_file=path; self.file_label.setText(Path(path).name)
             self.detach_btn.setEnabled(True); self.from_spin.setEnabled(True)
             self.field_combo.blockSignals(True); self.field_combo.clear(); self.field_combo.addItem("Вручную", "")
@@ -3067,6 +3409,8 @@ class MainWindow(QMainWindow):
 
     def detach_data(self):
         self.rows=[]; self.headers=[];self.table_keys=[]; self.selected_file=""
+        if self.document:
+            self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
         self.file_label.setText("Файл не выбран"); self.detach_btn.setEnabled(False)
         self.field_combo.blockSignals(True); self.field_combo.clear(); self.field_combo.addItem("Вручную",""); self.field_combo.addItem("Нумерация тиража","SEQ"); self.field_combo.blockSignals(False)
         self.table.clear(); self.table.setRowCount(0); self.table.setColumnCount(0)
@@ -3152,10 +3496,9 @@ class MainWindow(QMainWindow):
 
     def template_for_print_index(self,index):
         identity=self.template_identity_for_print_index(index)
-        if identity=="__current__":return self.template
         for block in self.composition_blocks:
-            if block.path==identity:
-                return self._load_template_cached(block.path,block.template)
+            if self._composition_identity(block)==identity:
+                return self._load_template_cached(block.path,block.template) if block.path and not str(block.path).startswith("__") else block.template
         return self.template
 
     def _load_template_cached(self,path,fallback=None):
@@ -3256,8 +3599,6 @@ class MainWindow(QMainWindow):
                     digits=self.seq_width.value();numbered["_SEQ"]=str(number).zfill(digits) if digits else str(number)
                     ordered.append((template,numbered))
             if reverse:ordered.reverse()
-            if any(abs(t.width-self.template.width)>0.001 or abs(t.height-self.template.height)>0.001 for t,_ in ordered):
-                raise ValueError("Все шаблоны в одном задании должны иметь одинаковую ширину и высоту.")
             return ordered
 
         def render_job(device,ordered,columns,width,rotation):
@@ -3285,18 +3626,28 @@ class MainWindow(QMainWindow):
         painter=QPainter()
         if not painter.begin(printer):raise RuntimeError("Не удалось открыть драйвер принтера.")
         try:
-            label_width=ordered[0][0].width if ordered else self.template.width
-            label_height=ordered[0][0].height if ordered else self.template.height
-            page_width=label_width*columns+self.column_gap*(columns-1)
-            # Map the app's mm coordinate space onto the requested full media page;
-            # printer printable-area offsets must not shift or crop the artwork.
-            viewport=printer.pageLayout().fullRectPixels(printer.resolution())
-            painter.setViewport(viewport)
-            painter.setWindow(QRect(0,0,max(1,round(page_width*1000)),max(1,round(label_height*1000))))
-            painter.scale(1000,1000)
+            varied=len({(round(template.width,3),round(template.height,3)) for template,_row in ordered})>1
+            columns=1 if varied else columns
+            def set_coordinate_space(template):
+                page_width=template.width*columns+self.column_gap*(columns-1)
+                page_height=template.height
+                painter.resetTransform()
+                painter.setViewport(printer.pageLayout().fullRectPixels(printer.resolution()))
+                painter.setWindow(QRect(0,0,max(1,round(page_width*1000)),max(1,round(page_height*1000))))
+                painter.scale(1000,1000)
+            if ordered:set_coordinate_space(ordered[0][0])
             for i,(template,row) in enumerate(ordered):
-                if i and i%columns==0 and not printer.newPage():raise RuntimeError("Драйвер не смог добавить следующую строку этикеток.")
-                col=i%columns; cell=QRectF(col*(label_width+self.column_gap),0,label_width,label_height)
+                if i and i%columns==0:
+                    if varied:
+                        width_correction=width-(ordered[0][0].width)
+                        page_size=QPageSize(QSizeF(max(1,template.width+width_correction),template.height),QPageSize.Unit.Millimeter,
+                            f"{template.name} {template.width:g}x{template.height:g}",QPageSize.SizeMatchPolicy.ExactMatch)
+                        printer.setFullPage(True)
+                        if not printer.setPageSize(page_size) or not printer.setPageOrientation(QPageLayout.Orientation.Portrait):
+                            raise RuntimeError(f"Драйвер не принял формат этикетки «{template.name}» {template.width:g} × {template.height:g} мм.")
+                    if not printer.newPage():raise RuntimeError("Драйвер не смог добавить следующую страницу этикетки.")
+                    set_coordinate_space(template)
+                col=i%columns; cell=QRectF(col*(template.width+self.column_gap),0,template.width,template.height)
                 self._paint_label(painter,row,cell,template,show_editor_background=preview)
         finally:painter.end()
 
@@ -3309,11 +3660,19 @@ class MainWindow(QMainWindow):
         if self.composition_tab is not None:
             index=self.editor_tabs.indexOf(self.composition_tab)
             if index>=0:self.editor_tabs.setCurrentIndex(index);return
-        dialog=QDialog(self);dialog.setWindowFlags(Qt.WindowType.Widget);dialog.setWindowTitle("Шаблоны тиража");dialog.resize(760,580);dialog.setMinimumSize(630,440)
+        dialog=QDialog(self);dialog.setWindowFlags(Qt.WindowType.Widget);dialog.setWindowTitle("Шаблоны проекта и порядок тиража");dialog.resize(760,580);dialog.setMinimumSize(630,440)
         self.composition_tab=dialog
         tab_index=self.editor_tabs.addTab(dialog,"Шаблоны тиража");self.editor_tabs.setCurrentIndex(tab_index)
+        original_blocks=[CompositionBlock(b.path,b.template,b.copies) for b in self.composition_blocks]
+        sequence_applied={"value":False};manager_switched={"value":False}
         def remove_composition_tab(*_):
             if self.composition_tab is dialog:
+                if manager_switched["value"] and not sequence_applied["value"]:
+                    self.composition_blocks=original_blocks
+                    if self.document:self.document["composition"]=original_blocks
+                    if not any(self._composition_identity(block)==self.active_template_identity for block in original_blocks):
+                        self.active_template_identity=self._composition_identity(original_blocks[0])
+                    self._refresh_template_selector();self._activate_template_identity(self.active_template_identity)
                 index=self.editor_tabs.indexOf(dialog);self.composition_tab=None
                 if index>=0:
                     self.editor_tabs.blockSignals(True);self.editor_tabs.removeTab(index);self.editor_tabs.blockSignals(False)
@@ -3322,14 +3681,51 @@ class MainWindow(QMainWindow):
         dialog.finished.connect(remove_composition_tab)
         dialog.setStyleSheet("QDialog{background:#f3f5f8;color:#20242b} QLabel{color:#20242b} QListWidget{background:white;color:#20242b;border:1px solid #cbd2dc;border-radius:5px} QListWidget::item{padding:8px} QListWidget::item:selected{background:#dce7ff;color:#172d62} QSpinBox{background:white;color:#20242b;padding:4px} QPushButton{background:white;color:#20242b;border:1px solid #cbd2dc;border-radius:4px;padding:6px}")
         layout=QVBoxLayout(dialog)
-        intro=QLabel("Блоки повторяются по кругу. Например: Шаблон A — 5 этикеток, затем шаблон B — 2; цикл повторится на всех строках тиража. Каждая этикетка расходует следующую строку данных."); intro.setWordWrap(True); layout.addWidget(intro)
+        intro=QLabel("Шаблоны хранятся вместе в проекте. У каждого свои размеры и данные. Блоки повторяются по кругу: например, один шаблон A, затем шесть шаблонов B. Выберите шаблон и нажмите «Редактировать», чтобы настроить его."); intro.setWordWrap(True); layout.addWidget(intro)
         working=[CompositionBlock(b.path,b.template,b.copies) for b in self.composition_blocks]
-        listing=QListWidget(); layout.addWidget(listing,1)
+        listing=QListWidget();listing.setMinimumHeight(105);layout.addWidget(listing,1)
+        class SequencePreview(QWidget):
+            def __init__(self):super().__init__();self.setMinimumHeight(155);self.setMaximumHeight(195)
+            def paintEvent(self,event):
+                painter=QPainter(self);painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.fillRect(self.rect(),QColor("#e7ebf1"))
+                area=QRectF(self.rect()).adjusted(12,24,-12,-10)
+                sequence=[];truncated=False
+                for block in working:
+                    count=max(1,int(block.copies));take=min(count,max(0,12-len(sequence)))
+                    sequence.extend([block]*take)
+                    if take<count:truncated=True;break
+                    if len(sequence)>=12:truncated=True;break
+                if not sequence:
+                    painter.end();return
+                gap_mm=3.0;total_w=sum(block.template.width for block in sequence)+gap_mm*(len(sequence)-1)
+                max_h=max(block.template.height for block in sequence)
+                scale=min(area.width()/max(1,total_w),(area.height()-18)/max(1,max_h))
+                x=area.left()+(area.width()-total_w*scale)/2;y=area.top()+(area.height()-18-max_h*scale)/2
+                for offset,block in enumerate(sequence):
+                    template=block.template;w=template.width*scale;h=template.height*scale
+                    cell=QRectF(x,y+(max_h*scale-h)/2,w,h)
+                    painter.fillRect(cell,QColor("white"))
+                    absolute=max(0,self_owner.from_spin.value()-1+offset)
+                    row=dict(self_owner.rows[absolute]) if absolute<len(self_owner.rows) else dict(self_owner.canvas.preview_row)
+                    row["_SEQ"]=str(self_owner.seq_start.value()+offset*int(self_owner.seq_direction.currentData() or 1))
+                    self_owner._paint_label(painter,row,cell,template,show_editor_background=True)
+                    painter.setPen(QPen(QColor("#4169e1" if offset==0 else "#8794a7"),2 if offset==0 else 1));painter.setBrush(Qt.BrushStyle.NoBrush);painter.drawRect(cell)
+                    painter.setPen(QColor("#475467"));caption=QRectF(x,y+max_h*scale+2,w,15)
+                    painter.drawText(caption,Qt.AlignmentFlag.AlignHCenter|Qt.AlignmentFlag.AlignTop,f"{offset+1}. {template.name}")
+                    x+=w+gap_mm*scale
+                if truncated:
+                    painter.setPen(QColor("#344054"));painter.drawText(QRectF(area.right()-25,area.top(),25,18),Qt.AlignmentFlag.AlignRight,"…")
+                painter.setPen(QColor("#344054"));painter.drawText(QRectF(8,3,self.width()-16,18),Qt.AlignmentFlag.AlignLeft,"ПРЕДПРОСМОТР ЛЕНТЫ · размеры показаны пропорционально")
+                painter.end()
+        self_owner=self
+        sequence_preview=SequencePreview();layout.addWidget(sequence_preview)
         def refresh():
             listing.clear()
             for block in working:
-                name="Текущий шаблон" if block.path is None else Path(block.path).stem
-                listing.addItem(f"{name} × {block.copies}")
+                name=("Текущий шаблон" if block.path is None else block.template.name if str(block.path).startswith("__") else Path(block.path).stem)
+                listing.addItem(f"{name} · {block.template.width:g} × {block.template.height:g} мм · {block.copies} шт.")
+            sequence_preview.update()
         refresh()
         form=QFormLayout(); copies=QSpinBox(); copies.setRange(1,999999); form.addRow("Этикеток в блоке",copies); layout.addLayout(form)
         def select_row(index):
@@ -3339,7 +3735,7 @@ class MainWindow(QMainWindow):
             index=listing.currentRow()
             if 0<=index<len(working):working[index].copies=value; refresh(); listing.setCurrentRow(index)
         copies.valueChanged.connect(change_copies)
-        controls=QHBoxLayout(); create=QPushButton("Создать шаблон…"); add=QPushButton("Добавить из файла…"); edit=QPushButton("Редактировать выбранный…"); remove=QPushButton("Удалить"); up=QPushButton("↑"); down=QPushButton("↓")
+        controls=QHBoxLayout(); create=QPushButton("Создать шаблон…"); add=QPushButton("Импортировать шаблон…"); edit=QPushButton("Выбрать на холсте"); remove=QPushButton("Удалить"); up=QPushButton("↑"); down=QPushButton("↓")
         for button in (create,add,edit,remove,up,down):controls.addWidget(button)
         controls.addStretch(); layout.addLayout(controls)
         profile_row=QHBoxLayout();save_profile=QPushButton("Сохранить последовательность…");load_profile=QPushButton("Открыть последовательность…");profile_row.addWidget(save_profile);profile_row.addWidget(load_profile);profile_row.addStretch();layout.addLayout(profile_row)
@@ -3348,7 +3744,8 @@ class MainWindow(QMainWindow):
             if not path:return
             if not path.lower().endswith(".layout.json"):path=Path(path).with_suffix(".layout.json").as_posix()
             try:
-                Path(path).write_text(json.dumps({"blocks":[{"path":block.path,"copies":block.copies} for block in working]},ensure_ascii=False,indent=2),encoding="utf-8")
+                Path(path).write_text(json.dumps({"blocks":[{"path":block.path,"copies":block.copies,
+                    "template":asdict(block.template)} for block in working]},ensure_ascii=False,indent=2),encoding="utf-8")
             except Exception as exc:QMessageBox.warning(dialog,"Не удалось сохранить последовательность",str(exc))
         def load_sequence():
             path,_=QFileDialog.getOpenFileName(dialog,"Открыть последовательность","","Компоновка шаблонов (*.layout.json)")
@@ -3357,11 +3754,17 @@ class MainWindow(QMainWindow):
                 data=json.loads(Path(path).read_text(encoding="utf-8"));loaded=[]
                 for record in data.get("blocks",[]):
                     source=record.get("path")
-                    template=self.template if source is None else self._template_from_file(source)
-                    if abs(template.width-self.template.width)>0.001 or abs(template.height-self.template.height)>0.001:raise ValueError("Размеры шаблонов должны совпадать с текущей этикеткой.")
-                    loaded.append(CompositionBlock(source,template,max(1,int(record.get("copies",1)))))
+                    template=(self._template_from_data(record["template"]) if record.get("template") else
+                              self.template if source is None else self._template_from_file(source))
+                    identity=source
+                    if source is not None and not str(source).startswith("__"):identity=f"__inline_template_{len(loaded)+1}__"
+                    loaded.append(CompositionBlock(identity,template,max(1,int(record.get("copies",1)))))
                 if not loaded:raise ValueError("В файле нет блоков шаблонов.")
                 working[:]=loaded;refresh();listing.setCurrentRow(0)
+                if manager_switched["value"]:
+                    self.composition_blocks=working
+                    if self.document:self.document["composition"]=working
+                    self._refresh_template_selector()
             except Exception as exc:QMessageBox.warning(dialog,"Не удалось открыть последовательность",str(exc))
         save_profile.clicked.connect(save_sequence);load_profile.clicked.connect(load_sequence)
         def add_template():
@@ -3369,52 +3772,63 @@ class MainWindow(QMainWindow):
             if not path:return
             try:
                 template=self._template_from_file(path)
-                if abs(template.width-self.template.width)>0.001 or abs(template.height-self.template.height)>0.001:raise ValueError("Размеры должны совпадать с текущей этикеткой.")
-                working.append(CompositionBlock(path,template,1)); refresh(); listing.setCurrentRow(len(working)-1)
+                identity=f"__inline_template_{len(working)+1}__"
+                while any(block.path==identity for block in working):identity+="_"
+                working.append(CompositionBlock(identity,template,1)); refresh(); listing.setCurrentRow(len(working)-1)
             except Exception as exc:QMessageBox.warning(dialog,"Не удалось добавить шаблон",str(exc))
         def create_template():
-            path,_=QFileDialog.getSaveFileName(dialog,"Создать шаблон","Новый шаблон.json","Шаблон Label Studio (*.json)")
-            if not path:return
-            if not path.lower().endswith(".json"):path+=".json"
-            template=LabelTemplate(name=Path(path).stem,width=self.template.width,height=self.template.height,elements=[Element()])
-            try:
-                Path(path).write_text(json.dumps(asdict(template),ensure_ascii=False,indent=2),encoding="utf-8")
-                working.append(CompositionBlock(path,template,1));refresh();listing.setCurrentRow(len(working)-1)
-                editor=MainWindow(template,Path(path),True);editor.setWindowTitle(f"Редактор шаблона — {Path(path).stem}");editor.show();self.template_editors.append(editor)
-            except Exception as exc:QMessageBox.warning(dialog,"Не удалось создать шаблон",str(exc))
+            name,accepted=QInputDialog.getText(dialog,"Новый шаблон проекта","Название шаблона:",text=f"Шаблон {len(working)+1}")
+            if not accepted:return
+            name=name.strip() or f"Шаблон {len(working)+1}"
+            template=LabelTemplate(name=name,width=self.template.width,height=self.template.height,elements=[Element()])
+            identity=f"__inline_template_{len(working)+1}__"
+            while any(block.path==identity for block in working):identity+="_"
+            working.append(CompositionBlock(identity,template,1));refresh();listing.setCurrentRow(len(working)-1)
+            edit_template()
         def edit_template():
             index=listing.currentRow()
             if not 0<=index<len(working):return
             block=working[index]
-            path=block.path
-            if path is None:
-                path,_=QFileDialog.getSaveFileName(dialog,"Сохранить текущий шаблон для редактирования","template.json","Шаблон Label Studio (*.json)")
-                if not path:return
-                if not path.lower().endswith(".json"):path+=".json"
-                try:Path(path).write_text(json.dumps(asdict(self.template),ensure_ascii=False,indent=2),encoding="utf-8")
-                except Exception as exc:QMessageBox.warning(dialog,"Не удалось сохранить шаблон",str(exc));return
-                block.path=path
-                refresh();listing.setCurrentRow(index)
-            editor=MainWindow(block.template,Path(path),True); editor.setWindowTitle(f"Редактор шаблона — {Path(path).stem}"); editor.show(); self.template_editors.append(editor)
-            editor.destroyed.connect(lambda *_: refresh())
+            if block.path is not None and not str(block.path).startswith("__"):
+                block.path=f"__inline_template_{index+1}__"
+            self.composition_blocks=working
+            manager_switched["value"]=True
+            if self.document:self.document["composition"]=working
+            identity=self._composition_identity(block)
+            self._refresh_template_selector();self._activate_template_identity(identity,show_canvas=True)
+            sequence_preview.update()
         def remove_block():
             index=listing.currentRow()
-            if 0<=index<len(working):working.pop(index);refresh()
+            if 0<=index<len(working):
+                working.pop(index);refresh()
+                if manager_switched["value"]:
+                    self.composition_blocks=working or [CompositionBlock(None,self.template,1)]
+                    if self.document:self.document["composition"]=self.composition_blocks
+                    if not any(self._composition_identity(block)==self.active_template_identity for block in self.composition_blocks):
+                        self.active_template_identity=self._composition_identity(self.composition_blocks[0])
+                        self._activate_template_identity(self.active_template_identity)
+                    else:self._refresh_template_selector()
         def move_block(delta):
             index=listing.currentRow(); target=index+delta
             if 0<=index<len(working) and 0<=target<len(working):working[index],working[target]=working[target],working[index];refresh();listing.setCurrentRow(target)
         create.clicked.connect(create_template);add.clicked.connect(add_template);edit.clicked.connect(edit_template);remove.clicked.connect(remove_block);up.clicked.connect(lambda:move_block(-1));down.clicked.connect(lambda:move_block(1))
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);layout.addWidget(buttons)
         def apply_sequence():
-            for block in working:
-                template=self.template if block.path is None else block.template
-                if abs(template.width-self.template.width)>0.001 or abs(template.height-self.template.height)>0.001:
-                    QMessageBox.warning(dialog,"Размеры шаблонов не совпадают","Все шаблоны в цикле должны иметь одинаковые размеры.");return
-            self.composition_blocks=working or [CompositionBlock(None,self.template,1)];self.refresh_print_preview();self.status.setText(f"Последовательность настроена: {len(working)} блоков");dialog.accept()
+            self.composition_blocks=working or [CompositionBlock(None,self.template,1)]
+            if self.document:self.document["composition"]=self.composition_blocks
+            if not any(self._composition_identity(block)==self.active_template_identity for block in self.composition_blocks):
+                self.active_template_identity=self._composition_identity(self.composition_blocks[0])
+                self._activate_template_identity(self.active_template_identity)
+            self._refresh_template_selector();sequence_applied["value"]=True
+            self.refresh_print_preview();self.status.setText(f"Последовательность настроена: {len(working)} блоков");dialog.accept()
         buttons.accepted.connect(apply_sequence);buttons.rejected.connect(dialog.reject)
         dialog.show()
 
     def configure_column_layout(self):
+        dimensions={(round(block.template.width,3),round(block.template.height,3)) for block in self.composition_blocks}
+        if len(dimensions)>1:
+            QMessageBox.information(self,"Колонки для шаблонов разного размера","В тираже есть шаблоны с разными размерами. Для такого тиража каждая этикетка будет печататься на отдельной странице с размером своего шаблона.")
+            return
         dialog=QDialog(self);dialog.setWindowTitle("Колонки ленты");dialog.resize(760,520)
         dialog.setStyleSheet("QDialog{background:#f3f5f8;color:#20242b} QLabel{color:#20242b} QSpinBox,QDoubleSpinBox{background:white;color:#20242b;padding:5px} QPushButton{background:white;color:#20242b;border:1px solid #cbd2dc;border-radius:4px;padding:6px}")
         root=QVBoxLayout(dialog);intro=QLabel("Предпросмотр показывает, как этикетки расположатся по ширине носителя. Проверьте допустимую ширину в настройках принтера.");intro.setWordWrap(True);root.addWidget(intro)
@@ -3455,6 +3869,15 @@ class MainWindow(QMainWindow):
     def _write_template(self,path):
         self.history_timer.stop();self._commit_history_change()
         data=asdict(self.template)
+        inline_blocks=[]
+        for index,block in enumerate(self.composition_blocks):
+            identity=None if block.path is None and block.template is self.template else str(block.path or f"__project_template_{index+1}__")
+            if identity and not identity.startswith("__"):
+                identity=f"__project_template_{index+1}__"
+            inline_blocks.append({"id":identity,"copies":max(1,int(block.copies)),"template":asdict(block.template)})
+        data["composition"]=inline_blocks
+        data["_active_template_id"]=self.active_template_identity
+        data["_project_data"]={"headers":self.headers,"keys":self.table_keys,"rows":self.rows,"source":self.selected_file}
         target=Path(path)
         if target.suffix.lower()!=".json": target=target.with_suffix(".json")
         try:
@@ -3462,9 +3885,10 @@ class MainWindow(QMainWindow):
             self.template_path=target
             if self.document:
                 self.document["path"]=target;self.document["saved"]=self._snapshot_document();self.document["last"]=self.document["saved"];self.document["dirty"]=False
+                self.document["data_dirty"]=False
                 self._update_tab_title(self.document)
-            self.setWindowTitle(f"{APP} — {target.stem}"); self.status.setText(f"Шаблон сохранён: {target.name}")
-            QMessageBox.information(self,"Шаблон сохранён",f"Файл сохранён:\n{target}")
+            self.setWindowTitle(f"{APP} — {target.stem}"); self.status.setText(f"Проект сохранён: {target.name}")
+            QMessageBox.information(self,"Проект сохранён",f"Все шаблоны тиража сохранены в одном файле:\n{target}")
         except Exception as e: QMessageBox.critical(self,"Ошибка сохранения",str(e))
 
     def save_template(self):
@@ -3475,18 +3899,30 @@ class MainWindow(QMainWindow):
 
     def save_template_as(self):
         default=str(self.template_path or Path.cwd()/f"{self.template.name}.json")
-        path,_=QFileDialog.getSaveFileName(self,"Сохранить шаблон как",default,"Шаблон Label Studio (*.json)")
+        path,_=QFileDialog.getSaveFileName(self,"Сохранить проект с шаблонами",default,"Проект Label Studio (*.json)")
         if path:self._write_template(path)
 
     def open_template(self):
-        path,_=QFileDialog.getOpenFileName(self,"Открыть шаблон","","Шаблон Label Studio (*.json)")
+        path,_=QFileDialog.getOpenFileName(self,"Открыть проект или шаблон","","Проект и шаблоны Label Studio (*.json)")
         if not path:return
         try:
             target=Path(path).resolve()
             for index,doc in enumerate(self.documents):
                 if doc.get("path") and Path(doc["path"]).resolve()==target:
                     self.editor_tabs.setCurrentIndex(index);return
-            template=self._template_from_file(target);self.add_document_tab(template,target)
+            data=json.loads(target.read_text(encoding="utf-8"));template=self._template_from_data(data)
+            project_blocks=[]
+            for record in data.get("composition",[]):
+                block_template=self._template_from_data(record.get("template") or data)
+                identity=record.get("id")
+                project_blocks.append(CompositionBlock(identity,block_template,max(1,int(record.get("copies",1)))))
+            active_id=str(data.get("_active_template_id","__current__"))
+            if project_blocks:
+                active_block=next((block for block in project_blocks if self._composition_identity(block)==active_id),None)
+                if active_block:template=active_block.template
+                else:active_id=self._composition_identity(project_blocks[0]);template=project_blocks[0].template
+            self.add_document_tab(template,target,project_blocks or [CompositionBlock(None,template,1)],active_id)
+            if "_project_data" in data:self._restore_project_data(data.get("_project_data"))
             self.status.setText(f"Открыт шаблон: {target.name}")
         except Exception as e: QMessageBox.critical(self,"Ошибка открытия шаблона",str(e))
 
