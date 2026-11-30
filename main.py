@@ -17,7 +17,7 @@ from PySide6.QtCore import Qt, QSize, QSizeF, QRect, QRectF, QPointF, Signal, QM
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap, QPageSize, QPageLayout, QAction, QKeySequence, QShortcut, QIcon, QTextLayout, QTextOption
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtPdf import QPdfDocument
-from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QPrintPreviewWidget, QPrinterInfo
+from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QPrinterInfo
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QColorDialog, QDoubleSpinBox, QGridLayout, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QFontComboBox, QInputDialog,
@@ -206,6 +206,48 @@ class CompositionBlock:
     copies: int = 1
 
 
+class JobPagePreview(QWidget):
+    """Draw one selected print page; never render the whole job for a preview."""
+    def __init__(self,dialog,parent=None):
+        super().__init__(parent);self.dialog=dialog;self.page=1;self.zoom_factor=1.0;self.fit_mode="page"
+        self.setMinimumSize(420,360);self.setAutoFillBackground(False)
+    def set_page(self,page):self.page=max(1,int(page));self.update()
+    def zoom(self,factor):self.fit_mode="manual";self.zoom_factor=max(.25,min(4,self.zoom_factor*factor));self.update()
+    def fit_width(self):self.fit_mode="width";self.update()
+    def fit_page(self):self.fit_mode="page";self.zoom_factor=1.0;self.update()
+    def paintEvent(self,event):
+        d=self.dialog;p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(),QColor("#e9edf3"))
+        ordered=getattr(d,"ordered",[])
+        if not ordered:p.end();return
+        page_count=max(1,getattr(d,"page_count",1));page=min(max(0,self.page-1),page_count-1)
+        per_page=1 if getattr(d,"mixed_sizes",False) else max(1,d.columns)
+        start=page*per_page;items=ordered[start:start+per_page]
+        rotation=int(getattr(d,"rotation",0) or 0)
+        rendered=[]
+        for template,row in items:
+            rendered.append((d.owner._rotated_template_copy(template,rotation) if rotation else template,row))
+        if not rendered:p.end();return
+        gap=0 if d.mixed_sizes else d.gap
+        base=rendered[0][0];page_w=base.width*(1 if d.mixed_sizes else max(1,d.columns))+gap*(0 if d.mixed_sizes else max(0,d.columns-1));page_h=base.height
+        margin=26;available=QRectF(self.rect()).adjusted(margin,margin,-margin,-margin)
+        sx=available.width()/max(1,page_w);sy=available.height()/max(1,page_h)
+        scale=min(sx,sy) if self.fit_mode!="width" else sx
+        if self.fit_mode=="manual":scale=min(sx,sy)*self.zoom_factor
+        page_rect=QRectF(available.center().x()-page_w*scale/2,available.center().y()-page_h*scale/2,page_w*scale,page_h*scale)
+        p.setPen(QPen(QColor("#344054"),1));p.setBrush(QColor("white"));p.drawRect(page_rect)
+        for item_index,(template,row) in enumerate(rendered):
+            w=template.width*scale;h=template.height*scale
+            x=page_rect.left()+item_index*(w+gap*scale)
+            target=QRectF(x,page_rect.center().y()-h/2,w,h)
+            d.owner._paint_label(p,row,target,template,show_editor_background=True)
+            p.setPen(QPen(QColor("#aab4c2"),.8));p.setBrush(Qt.BrushStyle.NoBrush);p.drawRect(target)
+            x+=w+gap*scale
+        p.setPen(QColor("#475467"));p.drawText(QRectF(8,self.height()-22,self.width()-16,18),Qt.AlignmentFlag.AlignCenter,
+                    f"Печатная страница {page+1} из {page_count} · {len(d.ordered)} этикеток в задании")
+        p.end()
+
+
 class PrintPreviewDialog(QDialog):
     def __init__(self,parent,printer,available,start,end,copies,orientation,continue_sequence,build_order,render_callback,print_callback):
         super().__init__(parent)
@@ -234,37 +276,45 @@ class PrintPreviewDialog(QDialog):
         self.variation_label=QLabel(f"Доступно вариантов: {available}");self.variation_label.setStyleSheet("color:#eaf1ff;font-size:12px");top_layout.addWidget(self.variation_label);root.addWidget(top)
         body=QHBoxLayout();body.setSpacing(12);root.addLayout(body,1)
 
-        left=QFrame();left.setObjectName("settingsCard");left.setFixedWidth(370);left_layout=QVBoxLayout(left);left_layout.setContentsMargins(18,16,18,16);left_layout.setSpacing(11)
-        printer_title=QLabel("ПРИНТЕР");printer_title.setObjectName("section");left_layout.addWidget(printer_title)
+        left=QFrame();left.setObjectName("settingsCard");left.setFixedWidth(370);left_layout=QVBoxLayout(left);left_layout.setContentsMargins(12,12,12,12);left_layout.setSpacing(8)
+        settings_scroll=QScrollArea();settings_scroll.setWidgetResizable(True);settings_scroll.setFrameShape(QFrame.Shape.NoFrame);settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        settings_content=QWidget();settings_layout=QVBoxLayout(settings_content);settings_layout.setContentsMargins(6,4,6,8);settings_layout.setSpacing(9);settings_scroll.setWidget(settings_content)
+        printer_title=QLabel("ПРИНТЕР");printer_title.setObjectName("section");settings_layout.addWidget(printer_title)
         printer_row=QHBoxLayout();self.printer_combo=QComboBox();self.printer_combo.setMinimumWidth(205);printer_row.addWidget(self.printer_combo,1)
-        self.refresh_button=QPushButton("⟳");self.refresh_button.setToolTip("Обновить список принтеров");printer_row.addWidget(self.refresh_button);left_layout.addLayout(printer_row)
-        self.printer_settings_button=QPushButton("Настройки принтера…");left_layout.addWidget(self.printer_settings_button)
+        self.refresh_button=QPushButton("⟳");self.refresh_button.setToolTip("Обновить список принтеров");printer_row.addWidget(self.refresh_button);settings_layout.addLayout(printer_row)
+        self.printer_settings_button=QPushButton("Настройки принтера…");settings_layout.addWidget(self.printer_settings_button)
         profile_row=QHBoxLayout();self.profile_combo=QComboBox();self.profile_combo.setMinimumWidth(140);self.profile_combo.setToolTip("Сохранённые профили печати")
         self.profile_save_button=QPushButton("＋");self.profile_save_button.setToolTip("Сохранить текущие настройки как профиль")
         self.profile_delete_button=QPushButton("−");self.profile_delete_button.setToolTip("Удалить выбранный профиль")
-        profile_row.addWidget(self.profile_combo,1);profile_row.addWidget(self.profile_save_button);profile_row.addWidget(self.profile_delete_button);left_layout.addLayout(profile_row)
-        left_layout.addSpacing(4);range_title=QLabel("КАКИЕ ЭТИКЕТКИ ПЕЧАТАТЬ");range_title.setObjectName("section");left_layout.addWidget(range_title)
-        range_row=QHBoxLayout();self.start_spin=QSpinBox();self.end_spin=QSpinBox()
-        self.start_spin.setPrefix("с № ");self.end_spin.setPrefix("по № ")
-        for spin in (self.start_spin,self.end_spin):spin.setRange(1,max(1,available))
-        self.start_spin.setValue(min(max(1,start),max(1,available)));self.end_spin.setValue(min(max(self.start_spin.value(),end),max(1,available)))
-        range_row.addWidget(self.start_spin);range_row.addWidget(QLabel("по"));range_row.addWidget(self.end_spin);left_layout.addLayout(range_row)
+        profile_row.addWidget(self.profile_combo,1);profile_row.addWidget(self.profile_save_button);profile_row.addWidget(self.profile_delete_button);settings_layout.addLayout(profile_row)
+        settings_layout.addSpacing(4);range_title=QLabel("КАКИЕ ЭТИКЕТКИ ПЕЧАТАТЬ");range_title.setObjectName("section");settings_layout.addWidget(range_title)
+        range_row=QHBoxLayout();self.start_spin=QSpinBox();self.end_spin=QSpinBox(self);self.end_spin.hide();self.quantity_spin=QSpinBox()
+        self.start_spin.setPrefix("с № ");self.start_spin.setRange(1,max(1,available) if parent.rows else 9999999)
+        self.start_spin.setValue(min(max(1,start),max(1,available) if parent.rows else 9999999))
+        self.end_spin.setRange(1,9999999);self.end_spin.setValue(max(start,end))
+        self.quantity_spin.setRange(1,max(1,available-start+1) if parent.rows else 9999999)
+        self.quantity_spin.setValue(max(1,end-start+1));self.quantity_spin.setSuffix(" этикеток")
+        self.quantity_spin.setMinimumWidth(185)
+        range_row.addWidget(self.start_spin);settings_layout.addLayout(range_row)
+        self.range_end_label=QLabel();self.range_end_label.setObjectName("hint");settings_layout.addWidget(self.range_end_label)
         hint_text=("Укажите первую и последнюю строку исходных данных включительно. При импорте PDF номер строки соответствует этикетке в файле. Для каждой строки шаблон подставится по порядку тиража." if parent.rows else "Укажите первую и последнюю этикетку включительно. Шаблоны будут чередоваться по заданной последовательности.")
-        range_hint=QLabel(hint_text);range_hint.setObjectName("hint");range_hint.setWordWrap(True);left_layout.addWidget(range_hint)
-        copies_title=QLabel("КОЛИЧЕСТВО КОПИЙ ДИАПАЗОНА");copies_title.setObjectName("section");left_layout.addWidget(copies_title)
-        self.copies_spin=QSpinBox();self.copies_spin.setRange(1,9999);self.copies_spin.setValue(max(1,copies));left_layout.addWidget(self.copies_spin)
-        orientation_title=QLabel("ОРИЕНТАЦИЯ ЭТИКЕТКИ");orientation_title.setObjectName("section");left_layout.addWidget(orientation_title)
+        range_hint=QLabel(hint_text);range_hint.setObjectName("hint");range_hint.setWordWrap(True);settings_layout.addWidget(range_hint)
+        cycle=[f"{block.template.name} × {max(1,int(block.copies))}" for block in parent.composition_blocks]
+        self.sequence_hint=QLabel("Порядок шаблонов: "+(" → ".join(cycle)+" → повтор" if cycle else "текущий шаблон"));self.sequence_hint.setObjectName("hint");self.sequence_hint.setWordWrap(True);settings_layout.addWidget(self.sequence_hint)
+        orientation_title=QLabel("ОРИЕНТАЦИЯ ЭТИКЕТКИ");orientation_title.setObjectName("section");settings_layout.addWidget(orientation_title)
         self.orientation_combo=QComboBox()
         for title,degrees in (("Книжная · 0°",0),("Книжная · 180°",180),("Альбомная · 90°",90),("Альбомная · 270°",270)):
             self.orientation_combo.addItem(title,degrees)
         legacy_orientation=orientation.value if isinstance(orientation,QPageLayout.Orientation) else int(orientation)
         if legacy_orientation==QPageLayout.Orientation.Landscape.value:legacy_orientation=90
-        self.orientation_combo.setCurrentIndex(max(0,self.orientation_combo.findData(legacy_orientation)));left_layout.addWidget(self.orientation_combo)
+        self.orientation_combo.setCurrentIndex(max(0,self.orientation_combo.findData(legacy_orientation)));settings_layout.addWidget(self.orientation_combo)
         self.preflight_check=QCheckBox("Проверять макет перед печатью")
         self.preflight_check.setChecked(bool(parent.settings.value("print/preflight",True)))
-        left_layout.addWidget(self.preflight_check)
-        self.advanced_toggle=QToolButton();self.advanced_toggle.setText("Дополнительные параметры  ▸");self.advanced_toggle.setCheckable(True);self.advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly);left_layout.addWidget(self.advanced_toggle)
+        settings_layout.addWidget(self.preflight_check)
+        self.advanced_toggle=QToolButton();self.advanced_toggle.setText("Дополнительные параметры  ▸");self.advanced_toggle.setCheckable(True);self.advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly);settings_layout.addWidget(self.advanced_toggle)
         self.advanced_panel=QFrame();advanced_layout=QVBoxLayout(self.advanced_panel);advanced_layout.setContentsMargins(4,0,4,0)
+        copies_title=QLabel("Повторить выбранный диапазон");copies_title.setObjectName("section");advanced_layout.addWidget(copies_title)
+        self.copies_spin=QSpinBox();self.copies_spin.setRange(1,9999);self.copies_spin.setValue(max(1,copies));advanced_layout.addWidget(self.copies_spin)
         self.continue_check=QCheckBox("Продолжать {SEQ} между копиями диапазона");self.continue_check.setChecked(continue_sequence);advanced_layout.addWidget(self.continue_check)
         self.reverse_check=QCheckBox("Печатать диапазон в обратном порядке");advanced_layout.addWidget(self.reverse_check)
         correction_row=QHBoxLayout();correction_row.addWidget(QLabel("Поправка ширины носителя"))
@@ -272,8 +322,10 @@ class PrintPreviewDialog(QDialog):
         self.width_correction_spin.setToolTip("Прибавляется к ширине носителя, передаваемой драйверу. Значение сохраняется отдельно для каждого принтера.")
         correction_row.addWidget(self.width_correction_spin);advanced_layout.addLayout(correction_row)
         self.columns_label=QLabel();self.columns_label.setObjectName("hint");advanced_layout.addWidget(self.columns_label)
-        self.columns_button=QPushButton("Настроить колонки ленты…");advanced_layout.addWidget(self.columns_button);self.advanced_panel.hide();left_layout.addWidget(self.advanced_panel)
-        left_layout.addStretch()
+        self.columns_button=QPushButton("Настроить колонки ленты…");advanced_layout.addWidget(self.columns_button);self.advanced_panel.hide();settings_layout.addWidget(self.advanced_panel)
+        left_layout.addWidget(settings_scroll,1)
+        quantity_title=QLabel("КОЛИЧЕСТВО ЭТИКЕТОК");quantity_title.setObjectName("section");left_layout.addWidget(quantity_title)
+        left_layout.addWidget(self.quantity_spin)
         self.summary=QLabel();self.summary.setStyleSheet("font-size:12px;font-weight:600;color:#344054;padding:7px 0");self.summary.setWordWrap(True);left_layout.addWidget(self.summary)
         self.print_button=QPushButton("Печать");self.print_button.setObjectName("primaryPrint");left_layout.addWidget(self.print_button)
         self.cancel_button=QPushButton("Отмена");left_layout.addWidget(self.cancel_button)
@@ -311,11 +363,10 @@ class PrintPreviewDialog(QDialog):
                 p.end()
         ribbon_title=QLabel("Первые этикетки в очереди · порядок шаблонов и размеры");ribbon_title.setObjectName("hint");preview_layout.addWidget(ribbon_title)
         self.ribbon_preview=RibbonPreview(self);preview_layout.addWidget(self.ribbon_preview)
-        self.preview=QPrintPreviewWidget(printer,self);self.preview.setZoomMode(QPrintPreviewWidget.ZoomMode.FitInView);preview_layout.addWidget(self.preview,1)
-        # Printer previews can be expensive for large variable-data runs. Coalesce
-        # rapid spin-box changes and render only the final requested page set.
+        self.preview=JobPagePreview(self,preview_card);preview_layout.addWidget(self.preview,1)
+        # Coalesce quick range edits; the page preview only paints its selected page.
         self._preview_timer=QTimer(self);self._preview_timer.setSingleShot(True)
-        self._preview_timer.setInterval(120);self._preview_timer.timeout.connect(self.preview.updatePreview)
+        self._preview_timer.setInterval(100);self._preview_timer.timeout.connect(self.preview.update)
         body.addWidget(preview_card,1)
 
         self._refresh_profile_list()
@@ -327,17 +378,16 @@ class PrintPreviewDialog(QDialog):
         self.refresh_button.clicked.connect(self._fill_printers)
         self.printer_settings_button.clicked.connect(self._open_printer_settings)
         self.advanced_toggle.toggled.connect(self._toggle_advanced)
-        self.start_spin.valueChanged.connect(self._range_changed);self.end_spin.valueChanged.connect(self._range_changed)
+        self.start_spin.valueChanged.connect(self._start_changed);self.quantity_spin.valueChanged.connect(self._quantity_changed)
         self.copies_spin.valueChanged.connect(self._refresh_job)
         self.orientation_combo.currentIndexChanged.connect(self._refresh_job)
         self.continue_check.toggled.connect(self._refresh_job);self.reverse_check.toggled.connect(self._refresh_job)
         self.width_correction_spin.valueChanged.connect(self._width_correction_changed)
         self.columns_button.clicked.connect(self._configure_columns)
-        self.preview.paintRequested.connect(self._paint_preview);self.preview.previewChanged.connect(self._sync_pages)
-        self.page_spin.valueChanged.connect(self.preview.setCurrentPage)
-        zoom_out.clicked.connect(self.preview.zoomOut);zoom_in.clicked.connect(self.preview.zoomIn)
-        fit_width.clicked.connect(lambda:self.preview.setZoomMode(QPrintPreviewWidget.ZoomMode.FitToWidth))
-        fit_page.clicked.connect(lambda:self.preview.setZoomMode(QPrintPreviewWidget.ZoomMode.FitInView))
+        self.page_spin.valueChanged.connect(self.preview.set_page)
+        zoom_out.clicked.connect(lambda:self.preview.zoom(.85));zoom_in.clicked.connect(lambda:self.preview.zoom(1.18))
+        fit_width.clicked.connect(self.preview.fit_width)
+        fit_page.clicked.connect(self.preview.fit_page)
         self.print_button.clicked.connect(self._print);self.cancel_button.clicked.connect(self.reject)
         self._refresh_job()
 
@@ -434,6 +484,7 @@ class PrintPreviewDialog(QDialog):
             self.owner.label_columns=max(1,int(profile["columns"]))
             self.owner.column_gap=max(0.0,float(profile.get("column_gap",0)))
             self.owner.settings.setValue("label_columns",self.owner.label_columns);self.owner.settings.setValue("column_gap",self.owner.column_gap)
+            self.owner.settings.setValue("print/columns_configured",True)
         self.owner.settings.setValue("printer/name",printer_name);self._save_printer_settings();self._refresh_job()
 
     def _delete_profile(self):
@@ -511,6 +562,13 @@ class PrintPreviewDialog(QDialog):
 
     def _refresh_job(self,*_):
         if not hasattr(self,"orientation_combo"):return
+        max_range=len(self.owner.rows) if self.owner.rows else 9999999
+        self.start_spin.blockSignals(True);self.start_spin.setRange(1,max(1,max_range));self.start_spin.setValue(min(self.start_spin.value(),max(1,max_range)));self.start_spin.blockSignals(False)
+        max_quantity=max(1,max_range-self.start_spin.value()+1)
+        self.quantity_spin.blockSignals(True);self.quantity_spin.setRange(1,max_quantity);self.quantity_spin.setValue(min(self.quantity_spin.value(),max_quantity));self.quantity_spin.blockSignals(False)
+        self.end_spin.setRange(1,max_range)
+        self.end_spin.setValue(min(max_range,self.start_spin.value()+self.quantity_spin.value()-1))
+        self.range_end_label.setText(f"Будут выбраны № {self.start_spin.value()}–{self.end_spin.value()} включительно")
         if self.end_spin.value()<self.start_spin.value():
             self.end_spin.blockSignals(True);self.end_spin.setValue(self.start_spin.value());self.end_spin.blockSignals(False)
         self.ordered=self.build_order(self.start_spin.value(),self.end_spin.value(),self.copies_spin.value(),self.continue_check.isChecked(),self.reverse_check.isChecked())
@@ -525,11 +583,13 @@ class PrintPreviewDialog(QDialog):
         media_note="Разные размеры: по одной этикетке на страницу, формат задаёт каждый шаблон." if self.mixed_sizes else page_status
         source_unit="строк" if self.owner.rows else "этикеток"
         self.summary.setText(f"Выбрано: {self.start_spin.value()}–{self.end_spin.value()} {source_unit} включительно\nИтого: {len(self.ordered)} этикеток · {pages} страниц · копий диапазона: {self.copies_spin.value()}\n{media_note}")
-        self.variation_label.setText(f"Доступно {self.available} {source_unit}")
+        self.variation_label.setText(f"Доступно {self.available} {source_unit}" if self.owner.rows else "Ручной тираж · без таблицы")
         self.ribbon_preview.update()
-        self._preview_timer.start();self._sync_pages()
+        self._sync_pages();self._preview_timer.start()
 
-    def _range_changed(self,*_):self._refresh_job()
+    def _start_changed(self,*_):self._refresh_job()
+
+    def _quantity_changed(self,*_):self._refresh_job()
 
     def _toggle_advanced(self,checked):
         self.advanced_panel.setVisible(checked);self.advanced_toggle.setText("Дополнительные параметры  ▾" if checked else "Дополнительные параметры  ▸")
@@ -594,14 +654,12 @@ class PrintPreviewDialog(QDialog):
         settings.sync()
         self.owner.schedule_history_change()
 
-    def _paint_preview(self,printer):
-        self._configure_page();self.render_callback(printer,self.ordered,self.columns,self.page_width,self.rotation)
-
     def _sync_pages(self,*_):
         if not hasattr(self,"page_spin"):return
-        count=max(1,self.preview.pageCount());current=max(1,self.preview.currentPage())
+        count=max(1,(len(getattr(self,"ordered",[]))+(1 if getattr(self,"mixed_sizes",False) else max(1,self.columns))-1)//(1 if getattr(self,"mixed_sizes",False) else max(1,self.columns)))
+        self.page_count=count;current=min(max(1,self.page_spin.value()),count)
         self.page_spin.blockSignals(True);self.page_spin.setRange(1,count);self.page_spin.setValue(min(current,count));self.page_spin.blockSignals(False)
-        self.page_total.setText(f"из {count}")
+        self.page_total.setText(f"из {count}");self.preview.set_page(current)
 
     def _print(self):
         self.owner.settings.setValue("print/range_start",self.start_spin.value());self.owner.settings.setValue("print/range_end",self.end_spin.value())
@@ -1068,7 +1126,7 @@ class LabelCanvas(QWidget):
                     else:self.alignment_y=target
             guide["position"] = round(min(max(raw, 0), limit), 3); self.update(); return
         if self.resize_data is not None and 0 <= self.selected_index < len(self.template.elements) and not self.template.elements[self.selected_index].layer_locked:
-            self._resize_selected(event.position()); self.moved.emit(); self.update(); return
+            self._resize_selected(event.position(),preserve_ratio=bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)); self.moved.emit(); self.update(); return
         if self.group_drag_start is not None and event.buttons() & Qt.MouseButton.LeftButton:
             start,positions=self.group_drag_start;dx=(event.position().x()-start.x())/self.scale;dy=(event.position().y()-start.y())/self.scale
             self.alignment_x=self.alignment_y=None
@@ -1145,7 +1203,7 @@ class LabelCanvas(QWidget):
             if math.hypot(point.x()-handle.x(),point.y()-handle.y())<=8:return name
         return ""
 
-    def _resize_selected(self,point):
+    def _resize_selected(self,point,preserve_ratio=False):
         handle,sx,sy,bx,by,bw,bh,angle=self.resize_data
         dx=point.x()-sx; dy=point.y()-sy; radians=math.radians(angle)
         dx,dy=math.cos(radians)*dx+math.sin(radians)*dy,-math.sin(radians)*dx+math.cos(radians)*dy
@@ -1159,14 +1217,18 @@ class LabelCanvas(QWidget):
         if top:
             nh=max(1.0,bh-dy); el.y=round(by+bh-nh,3); el.height=round(nh,3)
         elif bottom: el.height=round(max(1.0,bh+dy),3)
-        if el.lock_proportions:
+        if el.lock_proportions or preserve_ratio:
             ratio=bw/max(bh,.001)
-            if left or right:
-                el.height=round(el.width/ratio,3)
-                if top:el.y=round(by+bh-el.height,3)
-            else:
-                el.width=round(el.height*ratio,3)
-                if left:el.x=round(bx+bw-el.width,3)
+            horizontal=left or right;vertical=top or bottom
+            if horizontal and vertical:
+                use_width=abs(el.width-bw)/max(bw,1)>=abs(el.height-bh)/max(bh,1)
+            else:use_width=horizontal
+            if use_width:el.height=round(el.width/ratio,3)
+            else:el.width=round(el.height*ratio,3)
+            if left:el.x=round(bx+bw-el.width,3)
+            else:el.x=bx
+            if top:el.y=round(by+bh-el.height,3)
+            else:el.y=by
 
     def _snap_axis(self,position,width,height,rotation,axis):
         extent=abs(width*math.cos(math.radians(rotation)))+abs(height*math.sin(math.radians(rotation))) if axis=="x" else abs(width*math.sin(math.radians(rotation)))+abs(height*math.cos(math.radians(rotation)))
@@ -1681,7 +1743,11 @@ class MainWindow(QMainWindow):
         self.object_clipboard: Element | None=None
         self.object_clipboard_paste_count=0
         self.composition_blocks: list[CompositionBlock] = [CompositionBlock(None,self.template,1)]
-        self.label_columns = int(self.settings.value("label_columns",1))
+        columns_configured=bool(self.settings.value("print/columns_configured",False))
+        self.label_columns = int(self.settings.value("label_columns",1)) if columns_configured else 1
+        if not columns_configured:
+            self.settings.setValue("label_columns",1)
+            self.settings.setValue("print/columns_configured",True)
         self.column_gap = float(self.settings.value("column_gap",0.0))
         self.template_editors=[];self.composition_tab=None
         self.documents=[];self.document=None
@@ -1903,7 +1969,8 @@ class MainWindow(QMainWindow):
         data_head.addWidget(self.file_label); data_head.addWidget(self.detach_btn); data_head.addWidget(load_btn);data_head.addWidget(pdf_load_btn); dl.addLayout(data_head)
         self.table = QTableWidget(0, 0); self.table.setMaximumHeight(180); self.table.setToolTip("Дважды щёлкните ячейку, чтобы изменить значение. Нажмите на строку, чтобы увидеть именно эту запись на этикетке."); self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked|QAbstractItemView.EditTrigger.EditKeyPressed|QAbstractItemView.EditTrigger.AnyKeyPressed); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch);self.table.cellChanged.connect(self._table_cell_changed); dl.addWidget(self.table)
         self.table.cellClicked.connect(self.select_preview_row)
-        bottom = QHBoxLayout(); bottom.addWidget(QLabel("Печатать строк:")); self.from_spin = QSpinBox(); self.from_spin.setMinimum(1); self.from_spin.setMaximum(999999); self.from_spin.setValue(1); self.from_spin.setEnabled(False); self.count_spin = QSpinBox(); self.count_spin.setMinimum(1); self.count_spin.setMaximum(999999); self.count_spin.setValue(1); bottom.addWidget(self.from_spin); bottom.addWidget(QLabel("Количество:")); bottom.addWidget(self.count_spin)
+        bottom = QHBoxLayout(); self.from_spin = QSpinBox(data_panel); self.from_spin.setMinimum(1); self.from_spin.setMaximum(999999); self.from_spin.setValue(1); self.from_spin.setEnabled(False); self.from_spin.hide(); self.count_spin = QSpinBox(data_panel); self.count_spin.setMinimum(1); self.count_spin.setMaximum(999999); self.count_spin.setValue(1); self.count_spin.hide()
+        range_note=QLabel("Диапазон и количество задаются в окне печати");range_note.setStyleSheet(f"color:{MUTED}");bottom.addWidget(range_note)
         bottom.addSpacing(10); bottom.addWidget(QLabel("Нумерация с:")); self.seq_start=QSpinBox(); self.seq_start.setRange(0,999999999); self.seq_start.setValue(1); bottom.addWidget(self.seq_start)
         self.seq_direction=QComboBox(); self.seq_direction.addItem("↑ Вверх",1); self.seq_direction.addItem("↓ Вниз",-1); bottom.addWidget(self.seq_direction)
         bottom.addWidget(QLabel("Разрядность:")); self.seq_width=QSpinBox(); self.seq_width.setRange(0,18); self.seq_width.setValue(0); bottom.addWidget(self.seq_width); bottom.addStretch()
@@ -3553,9 +3620,13 @@ class MainWindow(QMainWindow):
         return sorted(issues)
 
     def print_labels(self):
-        available=len(self.rows) if self.rows else max(1,self.count_spin.value())
-        initial_start=int(self.settings.value("print/range_start",self.from_spin.value()))
-        initial_end=int(self.settings.value("print/range_end",min(available,self.from_spin.value()+self.count_spin.value()-1)))
+        available=len(self.rows) if self.rows else 9999999
+        initial_start=max(1,int(self.settings.value("print/range_start",self.from_spin.value()))) if self.rows else 1
+        if self.rows:
+            initial_end=int(self.settings.value("print/range_end",initial_start+self.count_spin.value()-1))
+            initial_end=min(len(self.rows),max(initial_start,initial_end))
+        else:
+            initial_end=initial_start
         initial_copies=int(self.settings.value("print/copies",1))
         template_settings=self.template.print_settings
         saved_orientation=int(template_settings.get("orientation",self.settings.value("print/orientation",0)))
@@ -3862,6 +3933,7 @@ class MainWindow(QMainWindow):
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);root.addWidget(buttons)
         if dialog.exec()==QDialog.DialogCode.Accepted:
             self.label_columns=columns.value();self.column_gap=gap.value();self.settings.setValue("label_columns",self.label_columns);self.settings.setValue("column_gap",self.column_gap)
+            self.settings.setValue("print/columns_configured",True)
             self.template.print_settings.update(columns=self.label_columns,column_gap=self.column_gap,orientation=orientation.currentData())
             if self.document:self.document.update(columns=self.label_columns,gap=self.column_gap)
             self.refresh_print_preview();self.status.setText(f"Печатная область: {self.label_columns} колонок, зазор {self.column_gap:.2f} мм")
