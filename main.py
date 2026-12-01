@@ -714,7 +714,7 @@ class LabelCanvas(QWidget):
         self.marquee_start:QPointF|None=None
         self.marquee_current:QPointF|None=None
         self.drag_guide: int | None = None
-        self.resize_data: tuple[str,float,float,float,float,float,float,float,float,float,float] | None = None
+        self.resize_data: tuple[str,float,float,float,float,float,float,float] | None = None
         self.alignment_x: float | None = None
         self.alignment_y: float | None = None
         self.setMinimumSize(560, 430)
@@ -1073,7 +1073,7 @@ class LabelCanvas(QWidget):
                 local=self._unrotate(event.position(),selected_rect,el.rotation)
                 handle=self._hit_resize_handle(local,selected_rect)
                 if handle:
-                    self.resize_data=(handle,event.position().x(),event.position().y(),el.x,el.y,el.width,el.height,el.rotation,el.font_size,el.letter_spacing_pt,el.line_spacing_pt)
+                    self.resize_data=(handle,event.position().x(),event.position().y(),el.x,el.y,el.width,el.height,el.rotation)
                     self.drag_start=None; self.drag_offset=None; return
         for i in range(len(self.template.elements) - 1, -1, -1):
             el = self.template.elements[i]
@@ -1205,7 +1205,7 @@ class LabelCanvas(QWidget):
         return ""
 
     def _resize_selected(self,point,preserve_ratio=False):
-        handle,sx,sy,bx,by,bw,bh,angle,base_font_size,base_letter_spacing,base_line_spacing=self.resize_data
+        handle,sx,sy,bx,by,bw,bh,angle=self.resize_data
         dx=point.x()-sx; dy=point.y()-sy; radians=math.radians(angle)
         dx,dy=math.cos(radians)*dx+math.sin(radians)*dy,-math.sin(radians)*dx+math.cos(radians)*dy
         dx/=self.scale; dy/=self.scale
@@ -1230,15 +1230,6 @@ class LabelCanvas(QWidget):
             else:el.x=bx
             if top:el.y=round(by+bh-el.height,3)
             else:el.y=by
-        if el.kind in ("text","symbol") and base_font_size>0:
-            width_scale=el.width/max(bw,.001);height_scale=el.height/max(bh,.001)
-            if horizontal and not vertical:font_scale=width_scale
-            elif vertical and not horizontal:font_scale=height_scale
-            elif el.lock_proportions or preserve_ratio:font_scale=width_scale
-            else:font_scale=min(width_scale,height_scale)
-            el.font_size=round(max(1.0,base_font_size*font_scale),2)
-            el.letter_spacing_pt=round(base_letter_spacing*font_scale,3)
-            el.line_spacing_pt=round(base_line_spacing*font_scale,3)
 
     def _snap_axis(self,position,width,height,rotation,axis):
         extent=abs(width*math.cos(math.radians(rotation)))+abs(height*math.sin(math.radians(rotation))) if axis=="x" else abs(width*math.sin(math.radians(rotation)))+abs(height*math.cos(math.radians(rotation)))
@@ -2973,11 +2964,14 @@ class MainWindow(QMainWindow):
         if selected:
             for el in selected:
                 if attr in ("x","y","width","height","rotation") and el.layer_locked:continue
-                if attr in ("width","height") and el.kind in ("text","symbol"):
-                    old_dimension=max(.001,getattr(el,attr));font_scale=max(.05,float(value)/old_dimension)
-                    el.font_size=round(max(1.0,el.font_size*font_scale),2)
+                if attr=="font_size" and el.kind in ("text","symbol"):
+                    font_scale=max(.01,float(value)/max(el.font_size,.01))
+                    el.width=round(max(.1,el.width*font_scale),3)
+                    el.height=round(max(.1,el.height*font_scale),3)
                     el.letter_spacing_pt=round(el.letter_spacing_pt*font_scale,3)
                     el.line_spacing_pt=round(el.line_spacing_pt*font_scale,3)
+                    el.font_size=value
+                    continue
                 if attr=="width" and el.lock_proportions:
                     ratio=el.height/max(el.width,.001);el.width=value;el.height=round(value*ratio,3)
                 elif attr=="height" and el.lock_proportions:
