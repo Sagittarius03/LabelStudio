@@ -21,7 +21,7 @@ from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QPrinterInfo
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QColorDialog, QDoubleSpinBox, QGridLayout, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QFontComboBox, QInputDialog,
-    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QMenu, QProgressDialog,
+    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QMenu, QProgressDialog, QPlainTextEdit,
     QToolBar, QVBoxLayout, QWidget, QHeaderView, QListWidget, QListWidgetItem, QScrollArea, QDockWidget,
 )
 
@@ -86,24 +86,30 @@ def draw_text_layout(painter: QPainter, element: Element, rect: QRectF, text: st
     font.setStyleStrategy(QFont.StyleStrategy.ForceOutline)
     font.setKerning(True)
     font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing,element.letter_spacing_pt*25.4/72/font_scale)
-    layout=QTextLayout(str(text or ""),font)
+    raw_text=str(text or "").replace("\r\n","\n").replace("\r","\n")
+    if not raw_text:return
     option=QTextOption()
     option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
     option.setUseDesignMetrics(True)
     horizontal="center" if element.kind=="symbol" else element.horizontal_alignment
     option.setAlignment({"left":Qt.AlignmentFlag.AlignLeft,"center":Qt.AlignmentFlag.AlignHCenter,
                          "right":Qt.AlignmentFlag.AlignRight}.get(horizontal,Qt.AlignmentFlag.AlignLeft))
-    layout.setTextOption(option);layout.beginLayout();lines=[];y=0.0
+    layouts=[];y=0.0
     line_gap=element.line_spacing_pt*25.4/72/font_scale
     layout_width=max(1.0,rect.width()/font_scale)
-    while True:
-        line=layout.createLine()
-        if not line.isValid():break
-        line.setLineWidth(layout_width);line.setPosition(QPointF(0,y));lines.append(line)
-        y+=line.height()+line_gap
-    layout.endLayout()
-    if not lines:return
-    total_height=max(0.0,(y-line_gap)*font_scale)
+    empty_line_height=QFontMetricsF(font).height()
+    for paragraph in raw_text.split("\n"):
+        layout=QTextLayout(paragraph,font);layout.setTextOption(option);layout.beginLayout();paragraph_lines=[]
+        while True:
+            line=layout.createLine()
+            if not line.isValid():break
+            line.setLineWidth(layout_width);line.setPosition(QPointF(0,y));paragraph_lines.append(line)
+            y+=line.height()+line_gap
+        layout.endLayout()
+        if not paragraph_lines:y+=empty_line_height+line_gap
+        else:layouts.append(layout)
+    y=max(0.0,y-line_gap)
+    total_height=max(0.0,y*font_scale)
     vertical="center" if element.kind=="symbol" else element.vertical_alignment
     vertical_offset={"top":0.0,"center":(rect.height()-total_height)/2,
                      "bottom":rect.height()-total_height}.get(vertical,(rect.height()-total_height)/2)
@@ -112,7 +118,7 @@ def draw_text_layout(painter: QPainter, element: Element, rect: QRectF, text: st
     clip_slack=font_size_mm*.4
     painter.setClipRect(QRectF(rect.left(),rect.top()-clip_slack*.2,rect.width(),rect.height()+clip_slack))
     painter.setPen(QColor(element.color));painter.translate(rect.left(),rect.top()+vertical_offset);painter.scale(font_scale,font_scale)
-    layout.draw(painter,QPointF(0,0))
+    for layout in layouts:layout.draw(painter,QPointF(0,0))
     painter.restore()
 
 
@@ -1879,7 +1885,7 @@ class MainWindow(QMainWindow):
                                            ("Вверх","⇡","top",1,0),("Центр","↕","center_v",1,1),("Вниз","⇣","bottom",1,2)):
             button=QPushButton(text); button.setIcon(self.glyph_icon(icon)); button.setToolTip(f"Выровнять объект: {text.lower()}"); button.clicked.connect(lambda _=False,a=alignment:self.align_selected(a)); align_grid.addWidget(button,row,col)
         rl.addWidget(self.align_panel)
-        self.value_edit = QLineEdit(); self.value_edit.setPlaceholderText("Текст или переменная, например {GTIN:Код}")
+        self.value_edit = QPlainTextEdit();self.value_edit.setPlaceholderText("Текст или переменная, например {GTIN:Код}");self.value_edit.setMinimumHeight(56);self.value_edit.setMaximumHeight(120)
         self.variable_button=QToolButton(); self.variable_button.setText("Переменная ▾"); self.variable_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup); self.variable_menu=QMenu(self.variable_button); self.variable_button.setMenu(self.variable_menu)
         self.field_combo = QComboBox(); self.field_combo.addItem("Вручную", ""); self.field_combo.addItem("Нумерация тиража", "SEQ")
         self.x_spin = self.num(3, 0, 300); self.y_spin = self.num(3, 0, 300); self.w_spin = self.num(30, .1, 300); self.h_spin = self.num(8, .1, 300); self.font_spin = self.num(10, 1, 96)
@@ -1930,7 +1936,7 @@ class MainWindow(QMainWindow):
         self.code_form.addRow("Номер", self.hri_position_combo); self.code_form.addRow("Выравнивание номера", self.hri_align_combo); self.code_form.addRow("Размер номера, pt", self.hri_font_spin); self.code_form.addRow("Из DataMatrix", self.dm_summary)
         self.shape_form.addRow("Форма",self.shape_type_combo); self.shape_form.addRow("Цвет контура",self.stroke_color_btn); self.shape_form.addRow("Толщина линии, мм",self.line_width_spin); self.shape_form.addRow("Стиль линии",self.line_style_combo); self.shape_form.addRow("Заливка",self.fill_check); self.shape_form.addRow("Цвет заливки",self.fill_color_btn)
         rl.addWidget(self.property_tabs,1)
-        self.value_edit.textEdited.connect(lambda _text:self.change_value()); self.field_combo.currentIndexChanged.connect(self.change_field)
+        self.value_edit.textChanged.connect(self.change_value); self.field_combo.currentIndexChanged.connect(self.change_field)
         self.variable_menu.aboutToShow.connect(self.rebuild_variable_menu)
         self.barcode_combo.currentTextChanged.connect(self.change_barcode_type)
         self.symbol_combo.currentTextChanged.connect(self.change_symbol)
@@ -2432,7 +2438,7 @@ class MainWindow(QMainWindow):
         value,accepted=QInputDialog.getMultiLineText(self,"Изменить данные объекта","Текст, код или переменная:",editable[0].value)
         if not accepted:return
         for element in editable:element.value=value
-        self.value_edit.setText(value);self.canvas.update();self.refresh_dm_summary();self.refresh_print_preview()
+        self.value_edit.setPlainText(value);self.canvas.update();self.refresh_dm_summary();self.refresh_print_preview()
 
     def section(self, text):
         label = QLabel(text); label.setStyleSheet(f"font-size:10px; font-weight:700; letter-spacing:1px; color:{MUTED}; padding:7px 0")
@@ -2833,7 +2839,7 @@ class MainWindow(QMainWindow):
             for s,v in [(self.x_spin,el.x),(self.y_spin,el.y),(self.w_spin,el.width),(self.h_spin,el.height),(self.font_spin,el.font_size),
                         (self.letter_spacing_spin,el.letter_spacing_pt),(self.line_spacing_spin,el.line_spacing_pt)]:
                 s.blockSignals(True); s.setValue(v); s.blockSignals(False)
-            self.value_edit.blockSignals(True); self.value_edit.setText(el.value); self.value_edit.blockSignals(False)
+            self.value_edit.blockSignals(True); self.value_edit.setPlainText(el.value); self.value_edit.blockSignals(False)
             self.field_combo.blockSignals(True)
             saved = el.value
             self.field_combo.setCurrentIndex(max(0, self.field_combo.findData(saved[1:-1] if saved.startswith("{") and saved.endswith("}") else "")))
@@ -2894,7 +2900,7 @@ class MainWindow(QMainWindow):
                 spin.blockSignals(True); spin.setValue(value); spin.blockSignals(False)
 
     def change_value(self):
-        value=self.value_edit.text();changed=False
+        value=self.value_edit.toPlainText();changed=False
         for el in self.selected_elements():
             if el.kind in ("text","symbol","qr","barcode","datamatrix"):
                 el.value=value;changed=True
@@ -2907,7 +2913,7 @@ class MainWindow(QMainWindow):
         changed=False
         for el in self.selected_elements():
             if el.kind=="symbol":el.value=value;changed=True
-        if changed:self.value_edit.setText(value);self.canvas.update();self.refresh_print_preview()
+        if changed:self.value_edit.setPlainText(value);self.canvas.update();self.refresh_print_preview()
 
     def choose_fill_color(self):
         el=self.selected_element()
@@ -2936,7 +2942,7 @@ class MainWindow(QMainWindow):
             add(f"Серийный номер из «{header}»",f"SERIAL:{header}")
 
     def insert_variable(self, token):
-        self.value_edit.insert("{"+token+"}")
+        self.value_edit.insertPlainText("{"+token+"}")
         self.change_value()
 
     def change_barcode_type(self, value):
@@ -2957,7 +2963,7 @@ class MainWindow(QMainWindow):
             token=str(self.field_combo.currentData())
             for selected in self.selected_elements():
                 if selected.kind in ("text","symbol","qr","barcode","datamatrix"):selected.value="{"+token+"}"
-            self.value_edit.setText(el.value); self.canvas.update(); self.refresh_dm_summary(); self.refresh_print_preview()
+            self.value_edit.setPlainText(el.value); self.canvas.update(); self.refresh_dm_summary(); self.refresh_print_preview()
 
     def change_prop(self, attr, value):
         selected=self.selected_elements()
@@ -3689,10 +3695,21 @@ class MainWindow(QMainWindow):
             device.setDocName(f"{APP} — {len(ordered)} этикеток")
             try:
                 base_count=last-first+1
-                use_device_copies=(copies>1 and not dialog.continue_check.isChecked() and device.supportsMultipleCopies())
-                render_order=ordered[:base_count] if use_device_copies else ordered
-                if use_device_copies:device.setCollateCopies(True)
-                device.setCopyCount(copies if use_device_copies else 1)
+                template_ids={self.template_identity_for_print_index(index) for index in range(first-1,last)}
+                static_manual=(not self.rows and len(template_ids)==1 and all(
+                    not re.search(r"\{[^{}]+\}",element.value)
+                    for template,_row in ordered for element in template.elements))
+                driver_can_copy=(device.supportsMultipleCopies() or "godex" in str(device.printerName()).casefold())
+                use_range_copies=(copies>1 and not dialog.continue_check.isChecked() and driver_can_copy)
+                use_static_quantity=(static_manual and len(ordered)>1 and driver_can_copy)
+                if use_range_copies:
+                    render_order=ordered[:base_count];driver_copy_count=copies
+                elif use_static_quantity:
+                    render_order=ordered[:1];driver_copy_count=len(ordered)
+                else:
+                    render_order=ordered;driver_copy_count=1
+                if driver_copy_count>1:device.setCollateCopies(True)
+                device.setCopyCount(driver_copy_count)
                 final_order=[(self._rotated_template_copy(t,rotation) if rotation else t,row) for t,row in render_order]
                 self._render_print_job(device,final_order,columns,width,preview=False)
             except Exception as exc:
