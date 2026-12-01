@@ -3696,12 +3696,21 @@ class MainWindow(QMainWindow):
             try:
                 base_count=last-first+1
                 template_ids={self.template_identity_for_print_index(index) for index in range(first-1,last)}
-                static_manual=(not self.rows and len(template_ids)==1 and all(
-                    not re.search(r"\{[^{}]+\}",element.value)
-                    for template,_row in ordered for element in template.elements))
+                def visible_values(template,row):
+                    values=[]
+                    for element in template.elements:
+                        if element.kind in ("text","symbol","qr","barcode","datamatrix"):
+                            values.append(self._resolved(element.value,row))
+                        elif element.kind in ("image","pdf"):
+                            encoded=self._resolved(element.value,row) if element.value.startswith("{") else element.asset_data
+                            values.append(encoded or element.asset_data)
+                        elif element.kind=="svg":values.append(element.asset_data)
+                    return tuple(values)
+                same_label=(len(template_ids)==1 and len(ordered)>1 and all(
+                    visible_values(template,row)==visible_values(*ordered[0]) for template,row in ordered[1:]))
                 driver_can_copy=(device.supportsMultipleCopies() or "godex" in str(device.printerName()).casefold())
                 use_range_copies=(copies>1 and not dialog.continue_check.isChecked() and driver_can_copy)
-                use_static_quantity=(static_manual and len(ordered)>1 and driver_can_copy)
+                use_static_quantity=(same_label and driver_can_copy)
                 if use_range_copies:
                     render_order=ordered[:base_count];driver_copy_count=copies
                 elif use_static_quantity:
