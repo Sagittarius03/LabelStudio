@@ -664,6 +664,7 @@ class PrintPreviewDialog(QDialog):
     def _print(self):
         self.owner.settings.setValue("print/range_start",self.start_spin.value());self.owner.settings.setValue("print/range_end",self.end_spin.value())
         self.owner.settings.setValue("print/copies",self.copies_spin.value());self.owner.settings.setValue("print/orientation",self.orientation_combo.currentData())
+        self.owner.settings.setValue("print/copies_configured",True)
         self.owner.settings.setValue("print/continue_sequence",self.continue_check.isChecked());self.owner.settings.sync()
         self.owner.settings.setValue("print/preflight",self.preflight_check.isChecked());self.owner.settings.sync()
         if self.preflight_check.isChecked():
@@ -713,7 +714,7 @@ class LabelCanvas(QWidget):
         self.marquee_start:QPointF|None=None
         self.marquee_current:QPointF|None=None
         self.drag_guide: int | None = None
-        self.resize_data: tuple[str,float,float,float,float,float,float,float] | None = None
+        self.resize_data: tuple[str,float,float,float,float,float,float,float,float,float,float] | None = None
         self.alignment_x: float | None = None
         self.alignment_y: float | None = None
         self.setMinimumSize(560, 430)
@@ -1072,7 +1073,7 @@ class LabelCanvas(QWidget):
                 local=self._unrotate(event.position(),selected_rect,el.rotation)
                 handle=self._hit_resize_handle(local,selected_rect)
                 if handle:
-                    self.resize_data=(handle,event.position().x(),event.position().y(),el.x,el.y,el.width,el.height,el.rotation)
+                    self.resize_data=(handle,event.position().x(),event.position().y(),el.x,el.y,el.width,el.height,el.rotation,el.font_size,el.letter_spacing_pt,el.line_spacing_pt)
                     self.drag_start=None; self.drag_offset=None; return
         for i in range(len(self.template.elements) - 1, -1, -1):
             el = self.template.elements[i]
@@ -1204,13 +1205,14 @@ class LabelCanvas(QWidget):
         return ""
 
     def _resize_selected(self,point,preserve_ratio=False):
-        handle,sx,sy,bx,by,bw,bh,angle=self.resize_data
+        handle,sx,sy,bx,by,bw,bh,angle,base_font_size,base_letter_spacing,base_line_spacing=self.resize_data
         dx=point.x()-sx; dy=point.y()-sy; radians=math.radians(angle)
         dx,dy=math.cos(radians)*dx+math.sin(radians)*dy,-math.sin(radians)*dx+math.cos(radians)*dy
         dx/=self.scale; dy/=self.scale
         left=handle in ("nw","w","sw"); right=handle in ("ne","e","se")
         top=handle in ("nw","n","ne"); bottom=handle in ("sw","s","se")
         el=self.template.elements[self.selected_index]
+        horizontal=left or right;vertical=top or bottom
         if left:
             nw=max(1.0,bw-dx); el.x=round(bx+bw-nw,3); el.width=round(nw,3)
         elif right: el.width=round(max(1.0,bw+dx),3)
@@ -1219,7 +1221,6 @@ class LabelCanvas(QWidget):
         elif bottom: el.height=round(max(1.0,bh+dy),3)
         if el.lock_proportions or preserve_ratio:
             ratio=bw/max(bh,.001)
-            horizontal=left or right;vertical=top or bottom
             if horizontal and vertical:
                 use_width=abs(el.width-bw)/max(bw,1)>=abs(el.height-bh)/max(bh,1)
             else:use_width=horizontal
@@ -1229,6 +1230,15 @@ class LabelCanvas(QWidget):
             else:el.x=bx
             if top:el.y=round(by+bh-el.height,3)
             else:el.y=by
+        if el.kind in ("text","symbol") and base_font_size>0:
+            width_scale=el.width/max(bw,.001);height_scale=el.height/max(bh,.001)
+            if horizontal and not vertical:font_scale=width_scale
+            elif vertical and not horizontal:font_scale=height_scale
+            elif el.lock_proportions or preserve_ratio:font_scale=width_scale
+            else:font_scale=min(width_scale,height_scale)
+            el.font_size=round(max(1.0,base_font_size*font_scale),2)
+            el.letter_spacing_pt=round(base_letter_spacing*font_scale,3)
+            el.line_spacing_pt=round(base_line_spacing*font_scale,3)
 
     def _snap_axis(self,position,width,height,rotation,axis):
         extent=abs(width*math.cos(math.radians(rotation)))+abs(height*math.sin(math.radians(rotation))) if axis=="x" else abs(width*math.sin(math.radians(rotation)))+abs(height*math.cos(math.radians(rotation)))
@@ -2963,6 +2973,11 @@ class MainWindow(QMainWindow):
         if selected:
             for el in selected:
                 if attr in ("x","y","width","height","rotation") and el.layer_locked:continue
+                if attr in ("width","height") and el.kind in ("text","symbol"):
+                    old_dimension=max(.001,getattr(el,attr));font_scale=max(.05,float(value)/old_dimension)
+                    el.font_size=round(max(1.0,el.font_size*font_scale),2)
+                    el.letter_spacing_pt=round(el.letter_spacing_pt*font_scale,3)
+                    el.line_spacing_pt=round(el.line_spacing_pt*font_scale,3)
                 if attr=="width" and el.lock_proportions:
                     ratio=el.height/max(el.width,.001);el.width=value;el.height=round(value*ratio,3)
                 elif attr=="height" and el.lock_proportions:
@@ -3627,7 +3642,7 @@ class MainWindow(QMainWindow):
             initial_end=min(len(self.rows),max(initial_start,initial_end))
         else:
             initial_end=initial_start
-        initial_copies=int(self.settings.value("print/copies",1))
+        initial_copies=int(self.settings.value("print/copies",1)) if bool(self.settings.value("print/copies_configured",False)) else 1
         template_settings=self.template.print_settings
         saved_orientation=int(template_settings.get("orientation",self.settings.value("print/orientation",0)))
         if saved_orientation==QPageLayout.Orientation.Landscape.value:saved_orientation=90
@@ -3679,7 +3694,12 @@ class MainWindow(QMainWindow):
         def send_print_job(device,ordered,columns,width,rotation,first,last,copies):
             device.setDocName(f"{APP} — {len(ordered)} этикеток")
             try:
-                final_order=[(self._rotated_template_copy(t,rotation) if rotation else t,row) for t,row in ordered]
+                base_count=last-first+1
+                use_device_copies=(copies>1 and not dialog.continue_check.isChecked() and device.supportsMultipleCopies())
+                render_order=ordered[:base_count] if use_device_copies else ordered
+                if use_device_copies:device.setCollateCopies(True)
+                device.setCopyCount(copies if use_device_copies else 1)
+                final_order=[(self._rotated_template_copy(t,rotation) if rotation else t,row) for t,row in render_order]
                 self._render_print_job(device,final_order,columns,width,preview=False)
             except Exception as exc:
                 QMessageBox.critical(self,"Ошибка печати",str(exc));return False
