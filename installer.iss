@@ -1,5 +1,7 @@
 #define AppName "Label Studio"
+#ifndef AppVersion
 #define AppVersion "0.1.0"
+#endif
 [Setup]
 AppId={{8521FA9F-6011-493A-9EA3-C762ABFD419B}
 AppName={#AppName}

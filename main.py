@@ -7,6 +7,10 @@ import json
 import math
 import re
 import sys
+import urllib.request
+import tempfile
+import zipfile
+import subprocess
 from collections import OrderedDict
 from io import BytesIO
 from dataclasses import asdict, dataclass, field
@@ -14,14 +18,14 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QSize, QSizeF, QRect, QRectF, QPointF, Signal, QMarginsF, QSettings, QByteArray, QBuffer, QIODevice, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap, QPageSize, QPageLayout, QAction, QKeySequence, QShortcut, QIcon, QTextLayout, QTextOption
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap, QPageSize, QPageLayout, QAction, QKeySequence, QShortcut, QIcon, QTextLayout, QTextOption, QTextCharFormat, QTextCursor
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QPrinterInfo
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QColorDialog, QDoubleSpinBox, QGridLayout, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QFontComboBox, QInputDialog,
-    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QMenu, QProgressDialog, QPlainTextEdit,
+    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QMenu, QProgressDialog, QPlainTextEdit, QTextEdit,
     QToolBar, QVBoxLayout, QWidget, QHeaderView, QListWidget, QListWidgetItem, QScrollArea, QDockWidget,
 )
 
@@ -31,6 +35,10 @@ except ImportError:
     _zxingcpp = None
 
 APP = "Label Studio"
+_version_file=Path(getattr(sys,"_MEIPASS",Path(__file__).resolve().parent))/"version.txt"
+try:APP_VERSION=_version_file.read_text(encoding="utf-8").strip()
+except OSError:APP_VERSION="0.1.0"
+GITHUB_RELEASES_API = "https://api.github.com/repos/Sagittarius03/LabelStudio/releases/latest"
 INK = "#20242b"
 MUTED = "#7e8793"
 ACCENT = "#4169e1"
@@ -54,6 +62,8 @@ class Element:
     font_family: str = "Arial"
     italic: bool = False
     underline: bool = False
+    text_styles: list[dict[str, Any]] = field(default_factory=list)
+    display_slice: str = ""
     horizontal_alignment: str = "left"
     vertical_alignment: str = "center"
     barcode_type: str = "Code 128"
@@ -72,6 +82,20 @@ class Element:
     lock_proportions: bool = False
 
 
+def parse_text_slice(expression: str):
+    if not expression:return None
+    parts=[int(part.strip()) if part.strip() else None for part in expression.split(":")]
+    if len(parts) not in (2,3):raise ValueError("Ожидается start:stop[:step]")
+    parsed=slice(*parts)
+    if parsed.step==0:raise ValueError("Шаг среза не может быть равен нулю")
+    return parsed
+
+
+def apply_text_slice(text: str, expression: str) -> str:
+    try:return text[parse_text_slice(expression)] if expression else text
+    except (TypeError,ValueError):return text
+
+
 def draw_text_layout(painter: QPainter, element: Element, rect: QRectF, text: str):
     """Lay out text consistently and apply optional tracking/leading."""
     font=QFont(element.font_family)
@@ -87,6 +111,21 @@ def draw_text_layout(painter: QPainter, element: Element, rect: QRectF, text: st
     font.setKerning(True)
     font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing,element.letter_spacing_pt*25.4/72/font_scale)
     raw_text=str(text or "").replace("\r\n","\n").replace("\r","\n")
+    layout_styles=element.text_styles
+    if element.display_slice:
+        original=raw_text
+        try:selected_positions=list(range(*parse_text_slice(element.display_slice).indices(len(original))))
+        except (TypeError,ValueError):selected_positions=list(range(len(original)))
+        raw_text="".join(original[position] for position in selected_positions)
+        layout_styles=[];run_start=None;run_attrs=None
+        for output_position,source_position in enumerate(selected_positions+[None]):
+            attrs={}
+            if source_position is not None:
+                source_style=next((span for span in element.text_styles if int(span.get("start",0))<=source_position<int(span.get("end",0))),{})
+                attrs={key:value for key,value in source_style.items() if key not in ("start","end")}
+            if attrs!=run_attrs:
+                if run_attrs and run_start is not None:layout_styles.append({"start":run_start,"end":output_position,**run_attrs})
+                run_start=output_position if attrs else None;run_attrs=attrs
     if not raw_text:return
     option=QTextOption()
     option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
@@ -98,8 +137,21 @@ def draw_text_layout(painter: QPainter, element: Element, rect: QRectF, text: st
     line_gap=element.line_spacing_pt*25.4/72/font_scale
     layout_width=max(1.0,rect.width()/font_scale)
     empty_line_height=QFontMetricsF(font).height()
+    offset=0
     for paragraph in raw_text.split("\n"):
-        layout=QTextLayout(paragraph,font);layout.setTextOption(option);layout.beginLayout();paragraph_lines=[]
+        layout=QTextLayout(paragraph,font);layout.setTextOption(option)
+        ranges=[]
+        for span in layout_styles:
+            start=max(0,int(span.get("start",0))-offset);end=min(len(paragraph),int(span.get("end",0))-offset)
+            if start>=end:continue
+            fmt=QTextCharFormat()
+            sf=QFont(font);sf.setBold(bool(span.get("bold",element.bold)));sf.setItalic(bool(span.get("italic",element.italic)));sf.setUnderline(bool(span.get("underline",element.underline)))
+            fmt.setFont(sf)
+            if span.get("color"):fmt.setForeground(QColor(span["color"]))
+            text_range=QTextLayout.FormatRange();text_range.start=start;text_range.length=end-start;text_range.format=fmt
+            ranges.append(text_range)
+        if ranges:layout.setFormats(ranges)
+        layout.beginLayout();paragraph_lines=[]
         while True:
             line=layout.createLine()
             if not line.isValid():break
@@ -108,6 +160,7 @@ def draw_text_layout(painter: QPainter, element: Element, rect: QRectF, text: st
         layout.endLayout()
         if not paragraph_lines:y+=empty_line_height+line_gap
         else:layouts.append(layout)
+        offset+=len(paragraph)+1
     y=max(0.0,y-line_gap)
     total_height=max(0.0,y*font_scale)
     vertical="center" if element.kind=="symbol" else element.vertical_alignment
@@ -1730,6 +1783,198 @@ class RasterCropDialog(QDialog):
         self.accept()
 
 
+class TextValueDialog(QDialog):
+    """Rich text value editor used by the canvas double-click action."""
+    def __init__(self, element: Element, parent=None):
+        super().__init__(parent)
+        self.element=element
+        self.initial_font_family=element.font_family;self.font_family_changed=False
+        self.text_color=element.color
+        self.setObjectName("textValueDialog")
+        self.setWindowTitle("Редактирование текста")
+        self.resize(840,690);self.setMinimumSize(700,600)
+        root=QVBoxLayout(self);root.setContentsMargins(20,18,20,18);root.setSpacing(12)
+        header=QVBoxLayout();header.setSpacing(3)
+        title=QLabel("Редактирование текста");title.setObjectName("dialogTitle");header.addWidget(title)
+        subtitle=QLabel("Настройте содержимое и внешний вид текста на этикетке.");subtitle.setObjectName("dialogSubtitle");header.addWidget(subtitle)
+        root.addLayout(header)
+        toolbar=QHBoxLayout();toolbar.setSpacing(6);root.addLayout(toolbar)
+        self.editor=QTextEdit();self.editor.setAcceptRichText(False);self.editor.setPlainText(element.value)
+        self.editor.setObjectName("textEditor")
+        self.editor.setPlaceholderText("Введите текст или переменную")
+        self._apply_initial_formatting()
+        for title,key,shortcut in (("Ж","bold","Ctrl+B"),("К","italic","Ctrl+I"),("Ч","underline","Ctrl+U")):
+            button=QToolButton();button.setObjectName("formatButton");button.setText(title);button.setFixedSize(38,36);button.setToolTip({"bold":"Жирный · Ctrl+B","italic":"Курсив · Ctrl+I","underline":"Подчёркивание · Ctrl+U"}[key])
+            button.clicked.connect(lambda _=False,s=key:self.toggle_format(s));toolbar.addWidget(button)
+            action=QAction(self);action.setShortcut(QKeySequence(shortcut));action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut);action.triggered.connect(lambda s=key:self.toggle_format(s));self.editor.addAction(action)
+        toolbar.addSpacing(10)
+        tools=QToolButton();tools.setObjectName("functionsButton");tools.setText("Текстовые функции  ▾");tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu=QMenu(tools)
+        for label,transform in (("В ВЕРХНИЙ РЕГИСТР",str.upper),("в нижний регистр",str.lower),("Как В Заголовке",str.title)):
+            menu.addAction(label).triggered.connect(lambda _=False,fn=transform:self.transform_text(fn))
+        menu.addSeparator();menu.addAction("Задать визуальный срез…",self.configure_slice)
+        menu.addAction("Сбросить визуальный срез",lambda:self.slice_edit.clear());tools.setMenu(menu);toolbar.addWidget(tools);toolbar.addStretch()
+        self.advanced_controls=QWidget();self.advanced_controls.setObjectName("propertiesPanel")
+        properties=QFormLayout(self.advanced_controls);properties.setContentsMargins(14,12,14,12);properties.setHorizontalSpacing(14);properties.setVerticalSpacing(8)
+        properties.setLabelAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
+        properties.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        font_row=QWidget();font_layout=QHBoxLayout(font_row);font_layout.setContentsMargins(0,0,0,0)
+        self.font_combo=QFontComboBox();self.font_combo.setCurrentFont(QFont(element.font_family));self.font_combo.setMinimumWidth(220)
+        self.font_size_spin=QDoubleSpinBox();self.font_size_spin.setRange(1,96);self.font_size_spin.setDecimals(1);self.font_size_spin.setSingleStep(.5);self.font_size_spin.setSuffix(" pt");self.font_size_spin.setValue(element.font_size)
+        font_layout.addWidget(self.font_combo,1);font_layout.addWidget(self.font_size_spin)
+        properties.addRow("Шрифт и размер",font_row)
+        spacing_row=QWidget();spacing_layout=QHBoxLayout(spacing_row);spacing_layout.setContentsMargins(0,0,0,0)
+        self.letter_spacing_spin=QDoubleSpinBox();self.letter_spacing_spin.setRange(-5,30);self.letter_spacing_spin.setDecimals(2);self.letter_spacing_spin.setSingleStep(.25);self.letter_spacing_spin.setSuffix(" pt");self.letter_spacing_spin.setValue(element.letter_spacing_pt)
+        self.line_spacing_spin=QDoubleSpinBox();self.line_spacing_spin.setRange(-5,30);self.line_spacing_spin.setDecimals(2);self.line_spacing_spin.setSingleStep(.25);self.line_spacing_spin.setSuffix(" pt");self.line_spacing_spin.setValue(element.line_spacing_pt)
+        spacing_layout.addWidget(QLabel("Буквы"));spacing_layout.addWidget(self.letter_spacing_spin);spacing_layout.addSpacing(12);spacing_layout.addWidget(QLabel("Строки"));spacing_layout.addWidget(self.line_spacing_spin);spacing_layout.addStretch()
+        properties.addRow("Интервалы",spacing_row)
+        self.color_button=QPushButton("Цвет текста");self.color_button.setObjectName("colorButton");self._set_color_button(self.text_color);self.color_button.clicked.connect(self.choose_color);properties.addRow("Цвет текста",self.color_button)
+        align_row=QWidget();align_layout=QHBoxLayout(align_row);align_layout.setContentsMargins(0,0,0,0)
+        self.horizontal_combo=QComboBox();self.horizontal_combo.addItem("Слева","left");self.horizontal_combo.addItem("По центру","center");self.horizontal_combo.addItem("Справа","right");self.horizontal_combo.setCurrentIndex(max(0,self.horizontal_combo.findData(element.horizontal_alignment)))
+        self.vertical_combo=QComboBox();self.vertical_combo.addItem("Сверху","top");self.vertical_combo.addItem("По центру","center");self.vertical_combo.addItem("Снизу","bottom");self.vertical_combo.setCurrentIndex(max(0,self.vertical_combo.findData(element.vertical_alignment)))
+        align_layout.addWidget(QLabel("По горизонтали"));align_layout.addWidget(self.horizontal_combo);align_layout.addSpacing(12);align_layout.addWidget(QLabel("По вертикали"));align_layout.addWidget(self.vertical_combo);align_layout.addStretch()
+        properties.addRow("Выравнивание",align_row)
+        self.slice_edit=QLineEdit(element.display_slice);self.slice_edit.setPlaceholderText("Пусто — показывать весь текст; пример: 0:5 или -5:");self.slice_edit.setClearButtonEnabled(True)
+        properties.addRow("Срез при печати",self.slice_edit)
+        self.slice_preview=QLabel();self.slice_preview.setWordWrap(True);self.slice_preview.setObjectName("slicePreview");properties.addRow("Фрагмент на этикетке",self.slice_preview)
+        self.slice_edit.textChanged.connect(self._update_slice_preview);self.editor.textChanged.connect(self._update_slice_preview)
+        self.font_combo.currentFontChanged.connect(self._mark_font_family_changed)
+        self.font_size_spin.valueChanged.connect(lambda _size:self._apply_editor_font())
+        self.letter_spacing_spin.valueChanged.connect(lambda _spacing:self._apply_editor_font())
+        self._apply_editor_font()
+        root.addWidget(self.advanced_controls)
+        if element.kind not in ("text","symbol"):
+            self.advanced_controls.hide()
+        root.addWidget(self.editor,1)
+        editor_caption=QHBoxLayout();editor_heading=QLabel("СОДЕРЖИМОЕ");editor_heading.setObjectName("sectionCaption");editor_caption.addWidget(editor_heading);editor_caption.addStretch()
+        editor_help=QLabel("Выделите фрагмент · Ctrl+B / Ctrl+I / Ctrl+U");editor_help.setObjectName("dialogSubtitle");editor_caption.addWidget(editor_help);root.addLayout(editor_caption)
+        root.addWidget(self.editor,1)
+        hint=QLabel("Срез влияет только на отображение и печать. Исходный текст и данные тиража не меняются.")
+        hint.setWordWrap(True);hint.setObjectName("dialogSubtitle");root.addWidget(hint)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);buttons.setObjectName("dialogButtons")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Применить")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setDefault(True)
+        buttons.accepted.connect(self.accept);buttons.rejected.connect(self.reject);root.addWidget(buttons)
+        self.setStyleSheet("""
+            QDialog#textValueDialog { background:#f3f5f8; color:#202a36; }
+            QLabel { color:#344054; font-size:13px; }
+            QLabel#dialogTitle { color:#17212f; font-size:20px; font-weight:700; }
+            QLabel#dialogSubtitle { color:#687588; font-size:12px; }
+            QLabel#sectionCaption { color:#35445a; font-size:11px; font-weight:700; letter-spacing:1px; }
+            QWidget#propertiesPanel { background:#ffffff; border:1px solid #dce2ea; border-radius:10px; }
+            QWidget#propertiesPanel QLabel { color:#344054; font-weight:600; }
+            QTextEdit#textEditor { background:#ffffff; color:#202a36; border:1px solid #cbd4df; border-radius:9px; padding:12px; selection-background-color:#c8d8ff; selection-color:#17212f; font-size:14px; }
+            QComboBox, QDoubleSpinBox, QLineEdit { background:#ffffff; color:#202a36; border:1px solid #cbd4df; border-radius:6px; padding:6px 8px; min-height:20px; }
+            QComboBox:focus, QDoubleSpinBox:focus, QLineEdit:focus, QTextEdit#textEditor:focus { border:1px solid #5b7cfa; }
+            QPushButton, QToolButton { background:#ffffff; color:#253247; border:1px solid #cbd4df; border-radius:7px; padding:7px 12px; }
+            QPushButton:hover, QToolButton:hover { background:#eef3ff; border-color:#9cb2ff; }
+            QToolButton#formatButton { font-size:15px; font-weight:700; padding:0; }
+            QToolButton#functionsButton { font-weight:600; padding:8px 12px; }
+            QPushButton#colorButton { font-weight:600; }
+            QLabel#slicePreview { background:#edf3ff; color:#294578; border:1px solid #d4e0fb; border-radius:6px; padding:7px 9px; font-weight:500; }
+            QDialogButtonBox QPushButton { min-width:100px; min-height:22px; font-weight:600; }
+            QDialogButtonBox QPushButton[text="Применить"] { background:#4169e1; color:white; border-color:#4169e1; }
+            QDialogButtonBox QPushButton[text="Применить"]:hover { background:#3157c7; }
+        """)
+        self._update_slice_preview()
+        self.editor.setFocus()
+
+    def _set_color_button(self,color):
+        self.color_button.setText("●  Выбрать цвет");self.color_button.setStyleSheet(f"QPushButton {{ color:{color}; font-weight:600; }}")
+
+    def _apply_editor_font(self):
+        current=self.editor.textCursor();position=current.position();anchor=current.anchor()
+        cursor=self.editor.textCursor();cursor.select(QTextCursor.SelectionType.Document)
+        family=self.font_combo.currentFont().family() if self.font_family_changed else self.initial_font_family
+        fmt=QTextCharFormat();fmt.setFontFamily(family);fmt.setFontPointSize(self.font_size_spin.value())
+        fmt.setFontLetterSpacingType(QFont.SpacingType.AbsoluteSpacing);fmt.setFontLetterSpacing(self.letter_spacing_spin.value())
+        cursor.mergeCharFormat(fmt)
+        restored=self.editor.textCursor();restored.setPosition(anchor);restored.setPosition(position,QTextCursor.MoveMode.KeepAnchor);self.editor.setTextCursor(restored)
+
+    def _mark_font_family_changed(self,_font):
+        self.font_family_changed=True;self._apply_editor_font()
+
+    def choose_color(self):
+        color=QColorDialog.getColor(QColor(self.text_color),self,"Цвет текста")
+        if color.isValid():self.text_color=color.name();self._set_color_button(color.name())
+
+    def _update_slice_preview(self,*_):
+        value=self.editor.toPlainText();shown=apply_text_slice(value,self.slice_edit.text())
+        self.slice_preview.setText(shown if shown else "(пустой фрагмент)")
+
+    def configure_slice(self):
+        spec,ok=QInputDialog.getText(self,"Срез при печати","Введите start:stop[:step]. Исходный текст не изменится:",text=self.slice_edit.text())
+        if not ok:return
+        try:parse_text_slice(spec.strip())
+        except (TypeError,ValueError):
+            QMessageBox.warning(self,"Неверный срез","Примеры: 0:5, 5:10, -5: или ::2. Шаг не может быть равен нулю.");return
+        self.slice_edit.setText(spec.strip())
+
+    def accept(self):
+        try:parse_text_slice(self.slice_edit.text().strip())
+        except (TypeError,ValueError):
+            QMessageBox.warning(self,"Неверный срез","Проверьте поле «Срез при печати»: формат start:stop[:step].");return
+        super().accept()
+
+    def _apply_initial_formatting(self):
+        cursor=self.editor.textCursor();cursor.select(QTextCursor.SelectionType.Document)
+        base=QTextCharFormat();base.setFontWeight(QFont.Weight.Bold if self.element.bold else QFont.Weight.Normal)
+        base.setFontItalic(self.element.italic);base.setFontUnderline(self.element.underline);base.setForeground(QColor(self.element.color));cursor.mergeCharFormat(base)
+        for span in self.element.text_styles:
+            cursor=self.editor.textCursor();cursor.setPosition(max(0,min(len(self.element.value),int(span.get("start",0)))))
+            cursor.setPosition(max(0,min(len(self.element.value),int(span.get("end",0)))),QTextCursor.MoveMode.KeepAnchor)
+            fmt=QTextCharFormat()
+            if "bold" in span:fmt.setFontWeight(QFont.Weight.Bold if span["bold"] else QFont.Weight.Normal)
+            if "italic" in span:fmt.setFontItalic(bool(span["italic"]))
+            if "underline" in span:fmt.setFontUnderline(bool(span["underline"]))
+            if span.get("color"):fmt.setForeground(QColor(span["color"]))
+            cursor.mergeCharFormat(fmt)
+
+    def toggle_format(self,key):
+        cursor=self.editor.textCursor()
+        if not cursor.hasSelection():return
+        selected=cursor.charFormat()
+        enabled=(selected.fontWeight()>=QFont.Weight.Bold if key=="bold" else selected.fontItalic() if key=="italic" else selected.fontUnderline())
+        fmt=QTextCharFormat()
+        if key=="bold":fmt.setFontWeight(QFont.Weight.Normal if enabled else QFont.Weight.Bold)
+        elif key=="italic":fmt.setFontItalic(not enabled)
+        else:fmt.setFontUnderline(not enabled)
+        cursor.mergeCharFormat(fmt);self.editor.setTextCursor(cursor)
+
+    def transform_text(self,transform):
+        cursor=self.editor.textCursor();selected=cursor.selectedText()
+        if not selected:
+            cursor.select(QTextCursor.SelectionType.Document);selected=cursor.selectedText()
+        cursor.insertText(transform(selected.replace("\u2029","\n")))
+
+    def text_result(self):
+        value=self.editor.toPlainText();styles=[];active={};previous=None
+        for position in range(len(value)):
+            cursor=self.editor.textCursor();cursor.setPosition(position);cursor.setPosition(position+1,QTextCursor.MoveMode.KeepAnchor)
+            fmt=cursor.charFormat();attrs={}
+            bold=fmt.fontWeight()>=QFont.Weight.Bold
+            italic=fmt.fontItalic();underline=fmt.fontUnderline()
+            if bold!=self.element.bold:attrs["bold"]=bold
+            if italic!=self.element.italic:attrs["italic"]=italic
+            if underline!=self.element.underline:attrs["underline"]=underline
+            if fmt.foreground().style()!=Qt.BrushStyle.NoBrush:
+                color=fmt.foreground().color().name()
+                if color!=self.element.color:attrs["color"]=color
+            signature=tuple(sorted(attrs.items()))
+            if signature!=previous:
+                if active:styles.append({"start":active[0],"end":position,**active[1]})
+                active=(position,attrs) if attrs else None;previous=signature
+            elif active and not attrs:
+                styles.append({"start":active[0],"end":position,**active[1]});active=None
+        if active:styles.append({"start":active[0],"end":len(value),**active[1]})
+        props={"font_family":self.font_combo.currentFont().family() if self.font_family_changed else self.initial_font_family,"font_size":self.font_size_spin.value(),
+               "letter_spacing_pt":self.letter_spacing_spin.value(),"line_spacing_pt":self.line_spacing_spin.value(),
+               "horizontal_alignment":self.horizontal_combo.currentData(),"vertical_alignment":self.vertical_combo.currentData(),
+               "color":self.text_color,"display_slice":self.slice_edit.text().strip()}
+        return value,styles,props
+
+
 class MainWindow(QMainWindow):
     templateClosing = Signal(object)
 
@@ -1775,6 +2020,7 @@ class MainWindow(QMainWindow):
             self.data_dock.setVisible(True)
             self.preview_dock.setVisible(True)
         self._sync_data_dock_floating(self.data_dock.isFloating())
+        if getattr(sys,"frozen",False) and sys.platform=="win32":QTimer.singleShot(2500,self.check_for_updates)
 
     def _build_ui(self):
         toolbar = QToolBar(); toolbar.setObjectName("mainToolbar"); toolbar.setMovable(False); toolbar.setIconSize(QSizeF(18, 18).toSize()); self.addToolBar(toolbar)
@@ -1937,6 +2183,10 @@ class MainWindow(QMainWindow):
         self.shape_form.addRow("Форма",self.shape_type_combo); self.shape_form.addRow("Цвет контура",self.stroke_color_btn); self.shape_form.addRow("Толщина линии, мм",self.line_width_spin); self.shape_form.addRow("Стиль линии",self.line_style_combo); self.shape_form.addRow("Заливка",self.fill_check); self.shape_form.addRow("Цвет заливки",self.fill_color_btn)
         rl.addWidget(self.property_tabs,1)
         self.value_edit.textChanged.connect(self.change_value); self.field_combo.currentIndexChanged.connect(self.change_field)
+        self.value_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.value_edit.customContextMenuRequested.connect(self._text_context_menu)
+        for key,style in (("Ctrl+B","bold"),("Ctrl+I","italic"),("Ctrl+U","underline")):
+            shortcut=QShortcut(QKeySequence(key),self.value_edit);shortcut.setContext(Qt.ShortcutContext.WidgetShortcut);shortcut.activated.connect(lambda s=style:self.toggle_text_style(s))
         self.variable_menu.aboutToShow.connect(self.rebuild_variable_menu)
         self.barcode_combo.currentTextChanged.connect(self.change_barcode_type)
         self.symbol_combo.currentTextChanged.connect(self.change_symbol)
@@ -2356,6 +2606,50 @@ class MainWindow(QMainWindow):
             action=QAction(title,self); action.setShortcut(QKeySequence(key)); action.triggered.connect(callback); label_menu.addAction(action)
         view_menu=bar.addMenu("Вид")
         reset_action=QAction("Восстановить расположение панелей",self); reset_action.triggered.connect(self.restore_default_docks); view_menu.addAction(reset_action)
+        help_menu=bar.addMenu("Справка")
+        update_action=QAction("Проверить обновления…",self);update_action.triggered.connect(self.check_for_updates);help_menu.addAction(update_action)
+
+    def check_for_updates(self):
+        try:
+            request=urllib.request.Request(GITHUB_RELEASES_API,headers={"Accept":"application/vnd.github+json","User-Agent":"LabelStudio-Updater"})
+            with urllib.request.urlopen(request,timeout=5) as response:release=json.loads(response.read().decode("utf-8"))
+            latest=str(release.get("tag_name","")).lstrip("v")
+            def version_key(value):
+                match=re.match(r"^(\d+(?:\.\d+)*)",value)
+                return tuple(int(part) for part in match.group(1).split(".")) if match else ()
+            if not latest or version_key(latest)<=version_key(APP_VERSION):return
+            assets=release.get("assets",[]);asset=next((a for a in assets if a.get("name")==f"LabelStudio-{latest}-Windows.zip"),None)
+            if not asset:return
+            if QMessageBox.question(self,"Доступно обновление",f"Доступна версия {latest}. Скачать и установить её сейчас?",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            self._download_and_apply_update(asset["browser_download_url"],latest)
+        except Exception as exc:
+            if not getattr(sys,"frozen",False):return
+            QMessageBox.information(self,"Проверка обновлений",f"Не удалось проверить обновления. Проверьте подключение к интернету.\n\n{exc}")
+
+    def _download_and_apply_update(self,url,version):
+        try:
+            root=Path(tempfile.gettempdir())/f"LabelStudio-update-{version}";root.mkdir(parents=True,exist_ok=True)
+            archive=root/"update.zip"
+            urllib.request.urlretrieve(url,archive)
+            unpack=root/"unpacked";unpack.mkdir(exist_ok=True)
+            with zipfile.ZipFile(archive) as zf:
+                base=unpack.resolve()
+                for entry in zf.infolist():
+                    target=(unpack/entry.filename).resolve()
+                    if base not in target.parents and target!=base:raise ValueError("Недопустимый путь в архиве обновления")
+                zf.extractall(unpack)
+            source=unpack/"LabelStudio";current=Path(sys.executable).resolve().parent
+            if not (source/"LabelStudio.exe").exists():raise ValueError("В архиве нет LabelStudio.exe")
+            script=root/"apply-update.ps1"
+            ps_quote=lambda value:"'"+str(value).replace("'","''").replace("`","``")+"'"
+            script.write_text(
+                f"Start-Sleep -Seconds 2\nCopy-Item -Path {ps_quote(source / '*')} -Destination {ps_quote(current)} -Recurse -Force\nStart-Process {ps_quote(current / 'LabelStudio.exe')}\n",
+                encoding="utf-8")
+            elevated_command=("Start-Process -FilePath powershell.exe -Verb RunAs -ArgumentList "
+                              f"@('-NoProfile','-ExecutionPolicy','Bypass','-File',{ps_quote(script)})")
+            subprocess.Popen(["powershell.exe","-NoProfile","-Command",elevated_command],creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            QApplication.quit()
+        except Exception as exc:QMessageBox.critical(self,"Ошибка обновления",f"Не удалось установить обновление.\n\n{exc}")
 
     def _add_shortcuts(self):
         delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self)
@@ -2398,9 +2692,14 @@ class MainWindow(QMainWindow):
         if not 0<=index<len(self.template.elements):return
         element=self.template.elements[index]
         if element.kind not in ("text","symbol","qr","barcode","datamatrix"):return
-        value,accepted=QInputDialog.getMultiLineText(self,"Изменить значение объекта","Текст, код или переменная:",element.value)
-        if accepted:
-            element.value=value;self.canvas.selected_index=index;self.select_element(index);self.canvas.update();self.refresh_print_preview()
+        dialog=TextValueDialog(element,self)
+        dialog.setWindowTitle("Редактирование текста" if element.kind in ("text","symbol") else "Редактирование значения")
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        value,styles,props=dialog.text_result();element.value=value
+        if element.kind in ("text","symbol"):
+            element.text_styles=styles
+            for name,new_value in props.items():setattr(element,name,new_value)
+        self.canvas.selected_index=index;self.select_element(index);self.canvas.update();self.refresh_print_preview()
 
     def _object_list_context_menu(self,position):
         item=self.object_list.itemAt(position)
@@ -2903,11 +3202,79 @@ class MainWindow(QMainWindow):
         value=self.value_edit.toPlainText();changed=False
         for el in self.selected_elements():
             if el.kind in ("text","symbol","qr","barcode","datamatrix"):
+                old=el.value
+                if el.kind in ("text","symbol") and old!=value and el.text_styles:
+                    prefix=0
+                    while prefix<min(len(old),len(value)) and old[prefix]==value[prefix]:prefix+=1
+                    suffix=0
+                    while suffix<min(len(old)-prefix,len(value)-prefix) and old[-1-suffix]==value[-1-suffix]:suffix+=1
+                    delta=len(value)-len(old);cut_end=len(old)-suffix
+                    updated=[]
+                    for span in el.text_styles:
+                        a,b=int(span.get("start",0)),int(span.get("end",0))
+                        if a<prefix and b>cut_end: b+=delta
+                        elif a>=cut_end:a+=delta;b+=delta
+                        elif b>prefix:b=prefix
+                        if b>a:updated.append({**span,"start":max(0,a),"end":min(len(value),b)})
+                    el.text_styles=updated
                 el.value=value;changed=True
         if changed:
             el=self.selected_element()
             if el and el.kind=="symbol": self.symbol_combo.blockSignals(True); self.symbol_combo.setCurrentText(el.value); self.symbol_combo.blockSignals(False)
             self.canvas.update(); self.refresh_dm_summary(); self.refresh_print_preview()
+
+    def _text_context_menu(self, position):
+        menu=QMenu(self.value_edit);cursor=self.value_edit.cursorForPosition(position)
+        if not cursor.hasSelection():cursor.select(QTextCursor.SelectionType.WordUnderCursor)
+        self.value_edit.setTextCursor(cursor)
+        for title,key in (("Жирный","bold"),("Курсив","italic"),("Подчёркнутый","underline")):
+            action=menu.addAction(title);action.triggered.connect(lambda _=False,s=key:self.toggle_text_style(s))
+        menu.addSeparator()
+        for title,fn in (("В ВЕРХНИЙ РЕГИСТР",str.upper),("в нижний регистр",str.lower),("Как В Заголовке",str.title)):
+            action=menu.addAction(title);action.triggered.connect(lambda _=False,f=fn:self.transform_text(f))
+        action=menu.addAction("Срез текста…");action.triggered.connect(self.slice_text)
+        element=self.selected_element()
+        if element and element.display_slice:
+            menu.addAction("Сбросить визуальный срез",self.clear_text_slice)
+        menu.exec(self.value_edit.mapToGlobal(position))
+
+    def toggle_text_style(self, style):
+        cursor=self.value_edit.textCursor();start,end=cursor.selectionStart(),cursor.selectionEnd()
+        if start==end:return
+        el=self.selected_element()
+        if not el or el.kind not in ("text","symbol"):return
+        points={start,end}
+        for span in el.text_styles:points.update((int(span.get("start",0)),int(span.get("end",0))))
+        points=sorted(p for p in points if 0<=p<=len(el.value))
+        pieces=[]
+        for a,b in zip(points,points[1:]):
+            if a==b:continue
+            old=next((s for s in el.text_styles if int(s.get("start",0))<=a and int(s.get("end",0))>=b),{})
+            attrs={k:v for k,v in old.items() if k not in ("start","end")}
+            if start<=a and b<=end:attrs[style]=not bool(attrs.get(style,False))
+            if attrs and any(v for v in attrs.values()):pieces.append({"start":a,"end":b,**attrs})
+        el.text_styles=pieces;self.canvas.update();self.refresh_print_preview();self.schedule_history_change()
+
+    def transform_text(self, transform):
+        cursor=self.value_edit.textCursor();start,end=cursor.selectionStart(),cursor.selectionEnd();whole=cursor.selectedText()
+        if not whole:start,end=0,len(self.value_edit.toPlainText());whole=self.value_edit.toPlainText()
+        cursor.setPosition(start);cursor.setPosition(end,QTextCursor.MoveMode.KeepAnchor);cursor.insertText(transform(whole))
+
+    def slice_text(self):
+        element=self.selected_element()
+        if not element or element.kind not in ("text","symbol"):return
+        spec,ok=QInputDialog.getText(self,"Срез при печати","Python-срез отображаемого текста, например 0:5, 5:10, -5: или ::2. Исходное значение останется без изменений:",text=element.display_slice or f"0:{len(element.value)}")
+        if not ok:return
+        try:
+            parse_text_slice(spec.strip())
+        except (ValueError,TypeError):
+            QMessageBox.warning(self,"Неверный срез","Введите start:stop[:step]. Шаг не должен быть равен нулю.");return
+        element.display_slice=spec.strip();self.canvas.update();self.refresh_print_preview()
+
+    def clear_text_slice(self):
+        element=self.selected_element()
+        if element and element.display_slice:
+            element.display_slice="";self.canvas.update();self.refresh_print_preview()
 
     def change_symbol(self,value):
         changed=False
