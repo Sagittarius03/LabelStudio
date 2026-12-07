@@ -23,7 +23,7 @@ uv run python -c "import zxingcpp; print(zxingcpp.__file__)"
 uv run pyinstaller --noconfirm --clean --windowed --name LabelStudio --icon assets/labelstudio.ico --add-data "logodeveloper.svg;." --add-data "assets;assets" --hidden-import zxingcpp --collect-all pystrich --collect-all qrcode --collect-all barcode --collect-all zxingcpp main.py
 ```
 
-GitHub Actions собирает Windows portable EXE и установщик Inno Setup при создании тега `v*`, затем публикует их в GitHub Releases. Установленная portable-версия проверяет последний релиз и по согласию скачивает ZIP, распаковывает и запускает обновлённую программу.
+GitHub Actions собирает Windows portable EXE и установщик Inno Setup при создании тега `v*` и сохраняет их ZIP-артефактом на 90 дней. Установленная portable-версия проверяет новые Actions-артефакты и по согласию скачивает ZIP, распаковывает и запускает обновлённую программу.
 
 ## Возможности первой версии
 

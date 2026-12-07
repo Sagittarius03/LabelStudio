@@ -39,6 +39,7 @@ _version_file=Path(getattr(sys,"_MEIPASS",Path(__file__).resolve().parent))/"ver
 try:APP_VERSION=_version_file.read_text(encoding="utf-8").strip()
 except OSError:APP_VERSION="0.1.0"
 GITHUB_RELEASES_API = "https://api.github.com/repos/Sagittarius03/LabelStudio/releases/latest"
+GITHUB_ACTIONS_ARTIFACTS_API = "https://api.github.com/repos/Sagittarius03/LabelStudio/actions/artifacts?per_page=100"
 INK = "#20242b"
 MUTED = "#7e8793"
 ACCENT = "#4169e1"
@@ -2611,17 +2612,30 @@ class MainWindow(QMainWindow):
 
     def check_for_updates(self):
         try:
-            request=urllib.request.Request(GITHUB_RELEASES_API,headers={"Accept":"application/vnd.github+json","User-Agent":"LabelStudio-Updater"})
-            with urllib.request.urlopen(request,timeout=5) as response:release=json.loads(response.read().decode("utf-8"))
-            latest=str(release.get("tag_name","")).lstrip("v")
             def version_key(value):
                 match=re.match(r"^(\d+(?:\.\d+)*)",value)
                 return tuple(int(part) for part in match.group(1).split(".")) if match else ()
-            if not latest or version_key(latest)<=version_key(APP_VERSION):return
-            assets=release.get("assets",[]);asset=next((a for a in assets if a.get("name")==f"LabelStudio-{latest}-Windows.zip"),None)
-            if not asset:return
-            if QMessageBox.question(self,"Доступно обновление",f"Доступна версия {latest}. Скачать и установить её сейчас?",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
-            self._download_and_apply_update(asset["browser_download_url"],latest)
+            headers={"Accept":"application/vnd.github+json","User-Agent":"LabelStudio-Updater"}
+            candidates=[]
+            try:
+                request=urllib.request.Request(GITHUB_RELEASES_API,headers=headers)
+                with urllib.request.urlopen(request,timeout=5) as response:release=json.loads(response.read().decode("utf-8"))
+                latest=str(release.get("tag_name","")).lstrip("v")
+                asset=next((a for a in release.get("assets",[]) if a.get("name")==f"LabelStudio-{latest}-Windows.zip"),None)
+                if asset:candidates.append((version_key(latest),latest,asset["browser_download_url"],"GitHub Release"))
+            except Exception:pass
+            request=urllib.request.Request(GITHUB_ACTIONS_ARTIFACTS_API,headers=headers)
+            with urllib.request.urlopen(request,timeout=8) as response:artifact_list=json.loads(response.read().decode("utf-8"))
+            for artifact in artifact_list.get("artifacts",[]):
+                match=re.fullmatch(r"LabelStudio-Windows-(\d+(?:\.\d+)*)",str(artifact.get("name","")))
+                if match and not artifact.get("expired"):
+                    version=match.group(1)
+                    candidates.append((version_key(version),version,artifact["archive_download_url"],"GitHub Actions"))
+            candidates=[item for item in candidates if item[0]>version_key(APP_VERSION)]
+            if not candidates:return
+            _,latest,url,source=max(candidates,key=lambda item:item[0])
+            if QMessageBox.question(self,"Доступно обновление",f"Доступна версия {latest} ({source}). Скачать и установить её сейчас?",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            self._download_and_apply_update(url,latest)
         except Exception as exc:
             if not getattr(sys,"frozen",False):return
             QMessageBox.information(self,"Проверка обновлений",f"Не удалось проверить обновления. Проверьте подключение к интернету.\n\n{exc}")
