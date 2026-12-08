@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import difflib
 import base64
 import hashlib
 import json
@@ -241,6 +242,13 @@ def normalize_gs1_payload(raw: str) -> str:
             if index+1<len(matches) and ai in variable_ais:pieces.append("<GS>")
         value="".join(pieces)
     return value
+
+
+def normalize_pdf_text(value: str) -> str:
+    """Normalize typography that PDF text extraction may split or vary."""
+    value=str(value or "").translate(str.maketrans({ch:"-" for ch in "‐‑‒–—―−﹣－"}))
+    value=re.sub(r"\s*([-])\s*",r"\1",value)
+    return re.sub(r"\s+"," ",value).strip().casefold()
 
 
 @dataclass
@@ -2221,10 +2229,11 @@ class MainWindow(QMainWindow):
         self.table_float_button.setToolTip("Показать таблицу данных отдельным плавающим окном")
         data_head.addWidget(self.table_float_button)
         self.file_label = QLabel("Файл не выбран"); self.file_label.setStyleSheet(f"color:{MUTED}")
-        load_btn = QPushButton("Импорт CSV / XLSX"); load_btn.setIcon(self.glyph_icon("↥")); load_btn.clicked.connect(self.load_data)
-        pdf_load_btn=QPushButton("Этикетки из PDF…");pdf_load_btn.setToolTip("Распознать этикетки на страницах PDF, создать поля шаблона и загрузить вариации тиража");pdf_load_btn.clicked.connect(self.import_pdf_labels)
+        load_btn = QPushButton("Импорт CSV / XLSX"); load_btn.setIcon(self.glyph_icon("↥"));load_btn.setToolTip("Загрузить таблицу в текущий шаблон или открыть для неё новую вкладку"); load_btn.clicked.connect(self.load_data)
+        self.export_btn=QPushButton("Экспорт CSV / Excel…");self.export_btn.setToolTip("Сохранить текущую таблицу тиража для редактирования");self.export_btn.setEnabled(False);self.export_btn.clicked.connect(self.export_data)
+        pdf_load_btn=QPushButton("Этикетки из PDF…");pdf_load_btn.setToolTip("Распознать этикетки и выбрать, заменить макет текущей вкладки или открыть распознанный шаблон отдельно");pdf_load_btn.clicked.connect(self.import_pdf_labels)
         self.detach_btn=QPushButton("Отвязать файл"); self.detach_btn.setIcon(self.glyph_icon("×","#c83e55")); self.detach_btn.setEnabled(False); self.detach_btn.setToolTip("Отключить источник данных и печатать макет с нумерацией."); self.detach_btn.clicked.connect(self.detach_data)
-        data_head.addWidget(self.file_label); data_head.addWidget(self.detach_btn); data_head.addWidget(load_btn);data_head.addWidget(pdf_load_btn); dl.addLayout(data_head)
+        data_head.addWidget(self.file_label); data_head.addWidget(self.detach_btn); data_head.addWidget(load_btn);data_head.addWidget(self.export_btn);data_head.addWidget(pdf_load_btn); dl.addLayout(data_head)
         self.table = QTableWidget(0, 0); self.table.setMaximumHeight(180); self.table.setToolTip("Дважды щёлкните ячейку, чтобы изменить значение. Нажмите на строку, чтобы увидеть именно эту запись на этикетке."); self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked|QAbstractItemView.EditTrigger.EditKeyPressed|QAbstractItemView.EditTrigger.AnyKeyPressed); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch);self.table.cellChanged.connect(self._table_cell_changed); dl.addWidget(self.table)
         self.table.cellClicked.connect(self.select_preview_row)
         bottom = QHBoxLayout(); self.from_spin = QSpinBox(data_panel); self.from_spin.setMinimum(1); self.from_spin.setMaximum(999999); self.from_spin.setValue(1); self.from_spin.setEnabled(False); self.from_spin.hide(); self.count_spin = QSpinBox(data_panel); self.count_spin.setMinimum(1); self.count_spin.setMaximum(999999); self.count_spin.setValue(1); self.count_spin.hide()
@@ -2448,7 +2457,7 @@ class MainWindow(QMainWindow):
         self.rows=[dict(row) for row in project_data.get("rows",[])];self.selected_file=str(project_data.get("source",""))
         if self.document:self.document["data_dirty"]=False
         self.file_label.setText(Path(self.selected_file).name if self.selected_file else "Файл не выбран")
-        self.detach_btn.setEnabled(bool(self.rows));self.from_spin.setEnabled(bool(self.rows))
+        self.detach_btn.setEnabled(bool(self.rows));self.export_btn.setEnabled(bool(self.rows));self.from_spin.setEnabled(bool(self.rows))
         self.field_combo.blockSignals(True);self.field_combo.clear();self.field_combo.addItem("Вручную","");self.field_combo.addItem("Нумерация тиража","SEQ")
         for header,key in zip(self.headers,self.table_keys):
             if key!="_PDF_KIND":self.field_combo.addItem(header,key)
@@ -3564,6 +3573,8 @@ class MainWindow(QMainWindow):
     def import_pdf_labels(self):
         path,_=QFileDialog.getOpenFileName(self,"Импортировать этикетки из PDF","","PDF-файлы (*.pdf)")
         if not path:return
+        import_target=self._choose_import_target(path,is_pdf=True)
+        if import_target is None:return
         document=QPdfDocument(self)
         progress=None
         try:
@@ -3573,7 +3584,7 @@ class MainWindow(QMainWindow):
             progress=QProgressDialog("Подготовка PDF…","",0,page_count,self);progress.setCancelButton(None);progress.setWindowModality(Qt.WindowModality.ApplicationModal);progress.setMinimumDuration(0);progress.setAutoClose(False);progress.setAutoReset(False);progress.show();QApplication.processEvents()
             pages,xs,ys=self._pdf_text_anchors(document,progress)
             if not xs or not ys:
-                if self._import_pdf_page_variants(path,document,progress):return
+                if self._import_pdf_page_variants(path,document,progress,import_target):return
                 QMessageBox.warning(self,"Не найдена сетка этикеток","Не удалось найти повторяющиеся заголовки этикеток в текстовом слое PDF. Отдельную область можно добавить через инструмент «Элемент PDF».");return
             first_page=next(i for i,page in enumerate(pages) if page);page_size=document.pagePointSize(first_page)
             xp=sorted(b-a for a,b in zip(xs,xs[1:]));yp=sorted(b-a for a,b in zip(ys,ys[1:]))
@@ -3695,10 +3706,10 @@ class MainWindow(QMainWindow):
                 rows.append(row)
             if not rows:raise ValueError("Не удалось подготовить строки тиража из PDF.")
             code_headers={"qr":"QR","datamatrix":"DataMatrix","barcode":"Штрихкод"}
-            self.add_document_tab(template);self.headers=[f"Текст {i+1}" for i in range(len(descriptors))]+[code_headers[slot["kind"]]+(f" {slot['slot']+1}" if sum(item["kind"]==slot["kind"] for item in code_slots)>1 else "") for slot in code_slots]+["Растровая графика"]
+            self._load_imported_template(template,import_target);self.headers=[f"Текст {i+1}" for i in range(len(descriptors))]+[code_headers[slot["kind"]]+(f" {slot['slot']+1}" if sum(item["kind"]==slot["kind"] for item in code_slots)>1 else "") for slot in code_slots]+["Растровая графика"]
             keys=[line["key"] for line in descriptors]+[slot["key"] for slot in code_slots]+["PDF_RASTER"]
             self.table_keys=keys;self.rows=rows;self.selected_file=path
-            self.file_label.setText(Path(path).name);self.detach_btn.setEnabled(True);self.from_spin.setEnabled(True)
+            self.file_label.setText(Path(path).name);self.detach_btn.setEnabled(True);self.export_btn.setEnabled(True);self.from_spin.setEnabled(True)
             self.field_combo.blockSignals(True);self.field_combo.clear();self.field_combo.addItem("Вручную","");self.field_combo.addItem("Нумерация тиража","SEQ")
             for header,key in zip(self.headers,keys):
                 if key!="PDF_RASTER":self.field_combo.addItem(header,key)
@@ -3718,7 +3729,7 @@ class MainWindow(QMainWindow):
             if progress:progress.close()
             document.close()
 
-    def _import_pdf_page_variants(self,path,document,progress):
+    def _import_pdf_page_variants(self,path,document,progress,import_target="new"):
         """Extract separate editable text/code objects from page-based variants."""
         page_count=document.pageCount()
         if page_count<2:return False
@@ -3767,12 +3778,36 @@ class MainWindow(QMainWindow):
             row={"_PDF_KIND":kind};available=list(editable_lines)
             for descriptor in text_descriptors[kind]:
                 best=min(available,key=lambda line:abs(line["x"]-descriptor["x"])+2*abs((line["y"]+line["height"])-(descriptor["y"]+descriptor["height"]))) if available else None
-                if best and abs((best["y"]+best["height"])-(descriptor["y"]+descriptor["height"]))<max(3,descriptor["height"]*.5):
+                if best and abs((best["y"]+best["height"])-(descriptor["y"]+descriptor["height"]))<max(6,descriptor["height"]*1.5):
                     row[descriptor["key"]]=best["text"];available.remove(best)
-                else:row[descriptor["key"]]=""
+                else:
+                    # PDF fonts sometimes shift a line when a dash is mapped to a
+                    # different glyph. Match normalized text before leaving a blank.
+                    target=normalize_pdf_text(descriptor.get("text",""))
+                    match=max(available,key=lambda line:difflib.SequenceMatcher(None,target,normalize_pdf_text(line["text"])).ratio(),default=None)
+                    similarity=difflib.SequenceMatcher(None,target,normalize_pdf_text(match["text"])).ratio() if match else 0
+                    if match and (similarity>=.72 or target==normalize_pdf_text(match["text"])):
+                        row[descriptor["key"]]=match["text"];available.remove(match)
+                    else:row[descriptor["key"]]=""
             for slot in code_descriptors[kind]:
                 matching=[code for code in codes if code["kind"]==slot["kind"]]
                 row[slot["key"]]=matching[slot["slot"]]["text"] if slot["slot"]<len(matching) else ""
+            if kind=="box" and not row.get("BARCODE"):
+                # Some PDF producers keep the GS1-128 human-readable string in
+                # the text layer while drawing the bars as vector paths. ZXing
+                # cannot decode those paths reliably at raster resolution.
+                sscc=next((re.search(r"(?:\(00\)\s*|\b00)(\d{18})",line["text"]) for line in lines
+                           if re.search(r"(?:\(00\)\s*|\b00)\d{18}",line["text"])),None)
+                if sscc:
+                    barcode_key="BARCODE"
+                    row[barcode_key]="00"+sscc.group(1)
+                    barcode_line=next(line for line in lines if sscc.group(0) in line["text"])
+                    # The SSCC caption sits directly below the GS1-128 bars.
+                    barcode_descriptors=code_descriptors.setdefault(kind,[])
+                    if not any(item["kind"]=="barcode" for item in barcode_descriptors):
+                        barcode_width=size.width()*.80
+                        barcode_descriptors.append({"kind":"barcode","slot":0,"key":barcode_key,
+                            "rect":QRectF((size.width()-barcode_width)/2,max(0,barcode_line["y"]-32),barcode_width,26),"barcode_type":"Code 128"})
             records.append(row)
             if progress:progress.setValue(page_count+page_index+1);QApplication.processEvents()
 
@@ -3794,16 +3829,12 @@ class MainWindow(QMainWindow):
             name="Коробочная этикетка" if kind=="box" else "Товарная этикетка"
             native_width,native_height=variant_sizes[kind]
             templates[kind]=LabelTemplate(name=name,width=native_width,height=native_height,elements=elements)
-        self.add_document_tab(templates[kinds[0]])
         blocks=[]
         for kind,count in runs:
             identity=None if kind==kinds[0] else f"__pdf_variant_{kind}__"
             block=CompositionBlock(identity,templates[kind],count);block._variant=kind;blocks.append(block)
-        self.composition_blocks=blocks
-        if self.document:self.document["composition"]=blocks
-        self.active_template_identity=self._composition_identity(blocks[0])
-        if self.document:self.document["active_template_id"]=self.active_template_identity
-        self._refresh_template_selector();self._activate_template_identity(self.active_template_identity)
+        active_identity=self._composition_identity(blocks[0])
+        self._load_imported_template(templates[kinds[0]],import_target,blocks,active_identity)
         keys=["_PDF_KIND"]
         for kind in kinds:
             for item in text_descriptors[kind]+code_descriptors[kind]:
@@ -3815,7 +3846,7 @@ class MainWindow(QMainWindow):
             elif key.startswith("BARCODE"):headers.append("Штрихкод"+(" "+key.rsplit("_",1)[-1] if key.endswith(tuple("0123456789")) else ""))
             elif key.startswith("QR_CODE"):headers.append("QR"+(" "+key.rsplit("_",1)[-1] if key.endswith(tuple("0123456789")) else ""))
         self.headers=headers;self.table_keys=keys;self.rows=records;self.selected_file=path
-        self.file_label.setText(Path(path).name);self.detach_btn.setEnabled(True);self.from_spin.setEnabled(True)
+        self.file_label.setText(Path(path).name);self.detach_btn.setEnabled(True);self.export_btn.setEnabled(True);self.from_spin.setEnabled(True)
         self.field_combo.blockSignals(True);self.field_combo.clear();self.field_combo.addItem("Вручную","");self.field_combo.addItem("Нумерация тиража","SEQ")
         for header,key in zip(headers[1:],keys[1:]):self.field_combo.addItem(header,key)
         self.field_combo.blockSignals(False)
@@ -3841,17 +3872,56 @@ class MainWindow(QMainWindow):
             self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
         self.update_preview();self.refresh_print_preview()
 
+    def _choose_import_target(self,path,is_pdf=False):
+        filename=Path(path).name
+        dialog=QMessageBox(self);dialog.setIcon(QMessageBox.Icon.Question)
+        dialog.setWindowTitle("Импорт PDF" if is_pdf else "Импорт таблицы")
+        dialog.setText(f"Куда импортировать файл «{filename}»?")
+        if is_pdf:
+            dialog.setInformativeText("Создать новый шаблон — распознать макет PDF в отдельной вкладке. Использовать текущий — заменить макет текущей вкладки распознанным и загрузить данные из PDF.")
+        else:
+            dialog.setInformativeText("Создать новый шаблон — открыть пустую вкладку и загрузить в неё таблицу. Использовать текущий — загрузить строки в текущую вкладку.")
+        new_button=dialog.addButton("Создать новый шаблон",QMessageBox.ButtonRole.YesRole)
+        current_button=dialog.addButton("Использовать текущий",QMessageBox.ButtonRole.NoRole)
+        dialog.addButton("Отмена",QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(current_button);dialog.exec()
+        if dialog.clickedButton() is new_button:return "new"
+        if dialog.clickedButton() is current_button:return "current"
+        return None
+
+    def _load_imported_template(self,template,target,composition=None,active_template_id=None):
+        composition=composition or [CompositionBlock(None,template,1)]
+        if active_template_id is None:
+            active_block=next((block for block in composition if block.template is template),composition[0])
+            active_template_id=self._composition_identity(active_block)
+        if target=="new":
+            self.add_document_tab(template,composition=composition,active_template_id=active_template_id)
+            if self.document:
+                self.document["dirty"]=True;self.document["data_dirty"]=True;self._update_tab_title(self.document)
+            return
+        self.history_timer.stop();self._commit_history_change()
+        template.name=self.template.name or template.name
+        self.composition_blocks=composition;self.active_template_identity=active_template_id
+        if self.document:self.document["composition"]=composition
+        self._activate_template_identity(active_template_id)
+        if self.document:self.document["data_dirty"]=True
+        self.history_timer.stop();self._commit_history_change()
+
     def load_data(self):
         path,_=QFileDialog.getOpenFileName(self,"Загрузить данные","","Таблицы (*.csv *.xlsx *.xlsm)")
         if not path: return
+        import_target=self._choose_import_target(path)
+        if import_target is None:return
         try:
             dialog=ImportOptionsDialog(path,self)
             if dialog.exec()!=QDialog.DialogCode.Accepted:return
+            if import_target=="new":
+                self.add_document_tab(LabelTemplate(name=Path(path).stem,elements=[Element()]))
             self.headers=list(dialog.headers);self.table_keys=list(dialog.headers); self.rows=[dict(row) for row in dialog.rows]
             if self.document:
                 self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
             self.selected_file=path; self.file_label.setText(Path(path).name)
-            self.detach_btn.setEnabled(True); self.from_spin.setEnabled(True)
+            self.detach_btn.setEnabled(True);self.export_btn.setEnabled(True); self.from_spin.setEnabled(True)
             self.field_combo.blockSignals(True); self.field_combo.clear(); self.field_combo.addItem("Вручную", "")
             self.field_combo.addItem("Нумерация тиража", "SEQ")
             for header in self.headers:
@@ -3870,11 +3940,42 @@ class MainWindow(QMainWindow):
             self.refresh_print_preview()
         except Exception as e: QMessageBox.critical(self,"Не удалось прочитать файл",str(e))
 
+    def export_data(self):
+        if not self.rows or not self.table_keys:return
+        path,selected=QFileDialog.getSaveFileName(self,"Экспортировать данные тиража","", "CSV (*.csv);;Excel (*.xlsx)")
+        if not path:return
+        suffix=Path(path).suffix.lower()
+        if not suffix:
+            suffix=".xlsx" if "Excel" in selected else ".csv";path+=suffix
+        try:
+            keys=[key for key in self.table_keys if key!="PDF_RASTER"]
+            headers=[header for header,key in zip(self.headers,self.table_keys) if key!="PDF_RASTER"]
+            def export_row(row):
+                return [(("Коробочная" if row.get(key)=="box" else "Товарная") if key=="_PDF_KIND" else row.get(key,"")) for key in keys]
+            if suffix==".xlsx":
+                from openpyxl import Workbook
+                workbook=Workbook();sheet=workbook.active;sheet.title="Данные"
+                sheet.append(headers)
+                for row in self.rows:sheet.append([str(value) for value in export_row(row)])
+                sheet.freeze_panes="A2";sheet.auto_filter.ref=sheet.dimensions
+                for cells in sheet.columns:
+                    letter=cells[0].column_letter
+                    sheet.column_dimensions[letter].width=min(60,max(12,max((len(str(cell.value or "")) for cell in cells),default=10)+2))
+                workbook.save(path)
+            elif suffix==".csv":
+                with open(path,"w",encoding="utf-8-sig",newline="") as stream:
+                    writer=csv.writer(stream);writer.writerow(headers)
+                    writer.writerows(export_row(row) for row in self.rows)
+            else:raise ValueError("Выберите формат CSV или XLSX.")
+            self.status.setText(f"Экспортировано строк: {len(self.rows)} · {Path(path).name}")
+        except Exception as exc:QMessageBox.critical(self,"Не удалось экспортировать данные",str(exc))
+
     def detach_data(self):
         self.rows=[]; self.headers=[];self.table_keys=[]; self.selected_file=""
         if self.document:
             self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
         self.file_label.setText("Файл не выбран"); self.detach_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
         self.field_combo.blockSignals(True); self.field_combo.clear(); self.field_combo.addItem("Вручную",""); self.field_combo.addItem("Нумерация тиража","SEQ"); self.field_combo.blockSignals(False)
         self.table.clear(); self.table.setRowCount(0); self.table.setColumnCount(0)
         self.from_spin.setValue(1); self.from_spin.setMaximum(1); self.from_spin.setEnabled(False)
@@ -4115,6 +4216,7 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _render_print_job(self,printer,ordered,columns,width,preview=False):
+        initial_layout=printer.pageLayout()
         painter=QPainter()
         if not painter.begin(printer):raise RuntimeError("Не удалось открыть драйвер принтера.")
         try:
@@ -4137,6 +4239,14 @@ class MainWindow(QMainWindow):
                         printer.setFullPage(True)
                         if not printer.setPageSize(page_size) or not printer.setPageOrientation(QPageLayout.Orientation.Portrait):
                             raise RuntimeError(f"Драйвер не принял формат этикетки «{template.name}» {template.width:g} × {template.height:g} мм.")
+                    else:
+                        # Several thermal drivers revert to their stock media on
+                        # newPage(). Reapply the configured custom roll size so
+                        # every page, including ribbon layouts, stays identical.
+                        printer.setFullPage(True)
+                        if not printer.setPageLayout(initial_layout):
+                            printer.setPageSize(initial_layout.pageSize())
+                            printer.setPageOrientation(initial_layout.orientation())
                     if not printer.newPage():raise RuntimeError("Драйвер не смог добавить следующую страницу этикетки.")
                     set_coordinate_space(template)
                 col=i%columns; cell=QRectF(col*(template.width+self.column_gap),0,template.width,template.height)
