@@ -2290,10 +2290,10 @@ class MainWindow(QMainWindow):
         self.file_label = QLabel("Файл не выбран"); self.file_label.setStyleSheet(f"color:{MUTED}")
         load_btn = QPushButton("Импорт CSV / XLSX"); load_btn.setIcon(self.glyph_icon("↥"));load_btn.setToolTip("Загрузить таблицу в текущий шаблон или открыть для неё новую вкладку"); load_btn.clicked.connect(self.load_data)
         self.export_btn=QPushButton("Экспорт CSV / Excel…");self.export_btn.setToolTip("Сохранить текущую таблицу тиража для редактирования");self.export_btn.setEnabled(False);self.export_btn.clicked.connect(self.export_data)
-        pdf_load_btn=QPushButton("Этикетки из PDF…");pdf_load_btn.setToolTip("Распознать этикетки и выбрать, заменить макет текущей вкладки или открыть распознанный шаблон отдельно");pdf_load_btn.clicked.connect(self.import_pdf_labels)
+        pdf_load_btn=QPushButton("Этикетки из PDF…");pdf_load_btn.setToolTip("Загрузить данные из PDF в текущий шаблон или создать отдельный распознанный шаблон");pdf_load_btn.clicked.connect(self.import_pdf_labels)
         self.detach_btn=QPushButton("Отвязать файл"); self.detach_btn.setIcon(self.glyph_icon("×","#c83e55")); self.detach_btn.setEnabled(False); self.detach_btn.setToolTip("Отключить источник данных и печатать макет с нумерацией."); self.detach_btn.clicked.connect(self.detach_data)
         data_head.addWidget(self.file_label); data_head.addWidget(self.detach_btn); data_head.addWidget(load_btn);data_head.addWidget(self.export_btn);data_head.addWidget(pdf_load_btn); dl.addLayout(data_head)
-        self.table = QTableWidget(0, 0); self.table.setMaximumHeight(180); self.table.setToolTip("Дважды щёлкните ячейку, чтобы изменить значение. Нажмите на строку, чтобы увидеть именно эту запись на этикетке."); self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked|QAbstractItemView.EditTrigger.EditKeyPressed|QAbstractItemView.EditTrigger.AnyKeyPressed); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch);self.table.cellChanged.connect(self._table_cell_changed); dl.addWidget(self.table)
+        self.table = QTableWidget(0, 0); self.table.setMaximumHeight(180); self.table.setToolTip("Дважды щёлкните ячейку, чтобы изменить значение. Дважды щёлкните заголовок или нажмите правой кнопкой, чтобы переименовать поле. Нажмите на строку, чтобы увидеть именно эту запись на этикетке."); self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked|QAbstractItemView.EditTrigger.EditKeyPressed|QAbstractItemView.EditTrigger.AnyKeyPressed); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch);self.table.cellChanged.connect(self._table_cell_changed);self.table.horizontalHeader().sectionDoubleClicked.connect(self.rename_data_column);self.table.horizontalHeader().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu);self.table.horizontalHeader().customContextMenuRequested.connect(self._data_header_context_menu); dl.addWidget(self.table)
         self.table.cellClicked.connect(self.select_preview_row)
         bottom = QHBoxLayout(); self.from_spin = QSpinBox(data_panel); self.from_spin.setMinimum(1); self.from_spin.setMaximum(999999); self.from_spin.setValue(1); self.from_spin.setEnabled(False); self.from_spin.hide(); self.count_spin = QSpinBox(data_panel); self.count_spin.setMinimum(1); self.count_spin.setMaximum(999999); self.count_spin.setValue(1); self.count_spin.hide()
         range_note=QLabel("Диапазон и количество задаются в окне печати");range_note.setStyleSheet(f"color:{MUTED}");bottom.addWidget(range_note)
@@ -3406,10 +3406,53 @@ class MainWindow(QMainWindow):
         def add(label,token):
             self.variable_menu.addAction(label).triggered.connect(lambda _=False,t=token:self.insert_variable(t))
         add("Нумерация тиража", "SEQ")
-        for header in self.headers:
-            add(f"Поле: {header}",header)
-            add(f"GTIN из «{header}»",f"GTIN:{header}")
-            add(f"Серийный номер из «{header}»",f"SERIAL:{header}")
+        for header,key in zip(self.headers,self.table_keys):
+            if key in ("PDF_RASTER","_PDF_KIND"):continue
+            add(f"Поле: {header}",key)
+            add(f"GTIN из «{header}»",f"GTIN:{key}")
+            add(f"Серийный номер из «{header}»",f"SERIAL:{key}")
+
+    def _data_header_context_menu(self,position):
+        header=self.table.horizontalHeader();column=header.logicalIndexAt(position)
+        if not (0<=column<len(self.table_keys)):return
+        menu=QMenu(self);rename=menu.addAction("Переименовать колонку…")
+        rename.setEnabled(self.table_keys[column] not in ("PDF_RASTER","_PDF_KIND"))
+        rename.triggered.connect(lambda _=False,index=column:self.rename_data_column(index))
+        menu.exec(header.mapToGlobal(position))
+
+    def rename_data_column(self,column):
+        if not (0<=column<len(self.table_keys)):return
+        old_key=self.table_keys[column]
+        if old_key in ("PDF_RASTER","_PDF_KIND"):return
+        old_name=self.headers[column]
+        new_name,accepted=QInputDialog.getText(self,"Переименовать поле данных","Новое имя колонки и переменной:",text=old_name)
+        if not accepted:return
+        new_name=new_name.strip()
+        if not new_name or "{" in new_name or "}" in new_name or new_name=="SEQ":
+            QMessageBox.warning(self,"Некорректное имя","Имя не должно быть пустым, содержать фигурные скобки или совпадать с SEQ.");return
+        if new_name in (key for index,key in enumerate(self.table_keys) if index!=column):
+            QMessageBox.warning(self,"Поле уже существует",f"Колонка «{new_name}» уже есть в таблице.");return
+        for element in self.template.elements:
+            def rename_reference(match):
+                token=match.group(1)
+                if token==old_key:return "{"+new_name+"}"
+                if token in (f"GTIN:{old_key}",f"SERIAL:{old_key}"):
+                    return "{"+token.split(":",1)[0]+":"+new_name+"}"
+                return match.group(0)
+            element.value=re.sub(r"\{([^{}]+)\}",rename_reference,element.value)
+        for row in self.rows:
+            if old_key in row:row[new_name]=row.pop(old_key)
+        self.headers[column]=new_name;self.table_keys[column]=new_name
+        header_item=self.table.horizontalHeaderItem(column)
+        if header_item:header_item.setText(new_name)
+        self.field_combo.blockSignals(True);self.field_combo.clear();self.field_combo.addItem("Вручную","");self.field_combo.addItem("Нумерация тиража","SEQ")
+        for header,key in zip(self.headers,self.table_keys):
+            if key in ("PDF_RASTER","_PDF_KIND"):continue
+            self.field_combo.addItem(header,key);self.field_combo.addItem(f"GTIN из «{header}»",f"GTIN:{key}");self.field_combo.addItem(f"Серийный номер из «{header}»",f"SERIAL:{key}")
+        self.field_combo.blockSignals(False);self.field_combo.setCurrentIndex(0)
+        if self.document:
+            self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
+        self.rebuild_variable_menu();self.update_preview();self.refresh_dm_summary();self.refresh_object_list();self.canvas.update();self.refresh_print_preview()
 
     def insert_variable(self, token):
         self.value_edit.insertPlainText("{"+token+"}")
@@ -3678,12 +3721,19 @@ class MainWindow(QMainWindow):
             size_match=re.search(r"(\d{2,3})\s*[xх×]\s*(\d{2,3})",Path(path).stem,re.IGNORECASE)
             if size_match:guessed_w=float(size_match.group(1));guessed_h=float(size_match.group(2))
             detected=sum(len(page) for page in pages)
-            options=PdfImportOptionsDialog(Path(path).name,document.pageCount(),f"{len(xs)} × {len(ys)}; всего меток текста: {detected}",guessed_w,guessed_h,self)
-            progress.hide()
-            if options.exec()!=QDialog.DialogCode.Accepted:return
-            width_mm=options.width_spin.value();height_mm=options.height_spin.value()
+            if import_target=="current":
+                # The current template defines the output label size. Importing
+                # its data must not ask to create or tune a replacement layout.
+                width_mm=self.template.width;height_mm=self.template.height
+                left_offset_mm=4.60;top_offset_mm=3.53
+            else:
+                options=PdfImportOptionsDialog(Path(path).name,document.pageCount(),f"{len(xs)} × {len(ys)}; всего меток текста: {detected}",guessed_w,guessed_h,self)
+                progress.hide()
+                if options.exec()!=QDialog.DialogCode.Accepted:return
+                width_mm=options.width_spin.value();height_mm=options.height_spin.value()
+                left_offset_mm=options.left_offset.value();top_offset_mm=options.top_offset.value()
             crop_w=width_mm*72/25.4;crop_h=height_mm*72/25.4
-            offset_x=options.left_offset.value()*72/25.4;offset_y=options.top_offset.value()*72/25.4
+            offset_x=left_offset_mm*72/25.4;offset_y=top_offset_mm*72/25.4
             progress.setLabelText("Извлечение текста и графики из PDF…");progress.setRange(0,page_count);progress.setValue(0);progress.show();QApplication.processEvents()
             labels=[]
             for page_index,anchors in enumerate(pages):
@@ -3775,12 +3825,12 @@ class MainWindow(QMainWindow):
                         label["code_values"]["datamatrix"][0]=fallback
                     else:label["code_values"]["datamatrix"].append(fallback)
                 code_text_lines=self._pdf_gs1_line_indexes(label["lines"])
-                if not marking_pdf and page_index not in raster_page_cache:
+                if import_target=="new" and not marking_pdf and page_index not in raster_page_cache:
                     raster_page_cache.clear()
                     progress.setLabelText(f"Сохранение графики · страница {page_index+1}");QApplication.processEvents()
                     page_size=document.pagePointSize(page_index)
                     raster_page_cache[page_index]=self._pdf_render_region(document,page_index,QRectF(0,0,page_size.width(),page_size.height()),4.0)
-                if not marking_pdf:
+                if import_target=="new" and not marking_pdf:
                     raster_image=self._pdf_region_raster(document,page_index,label["crop"],label["lines"],[code["rect"] for code in label["codes"]],raster_page_cache[page_index])
                     label["raster_data"]=image_to_base64(raster_image);del raster_image
                 # In marking PDFs the printed GS1 human-readable line is useful
@@ -3799,30 +3849,31 @@ class MainWindow(QMainWindow):
                     key={"qr":"QR_CODE","datamatrix":"DATA_MATRIX","barcode":"BARCODE"}[kind]
                     if slot:key+=f"_{slot+1:02d}"
                     code_slots.append({"kind":kind,"slot":slot,"key":key})
-            template=LabelTemplate(name=f"{Path(path).stem} · PDF",width=width_mm,height=height_mm,elements=[])
-            sx=width_mm/max(crop_w,1);sy=height_mm/max(crop_h,1)
-            if not marking_pdf:
-                template.elements.append(Element(kind="image",x=0,y=0,width=width_mm,height=height_mm,value="{PDF_RASTER}") )
-            for index,line in enumerate(descriptors):
-                x=max(0,line["x"]*sx);y=max(0,line["y"]*sy)
-                element_width=max(4,width_mm-x-.7);element_height=max(2,line["height"]*sy+1.1)
-                font_size=max(3,round(line["height"]*.92))
-                element_height=max(element_height,font_size*25.4/72*1.4)
-                template.elements.append(Element(kind="text",x=round(x,3),y=round(y,3),width=round(element_width,3),height=round(element_height,3),value="{"+line["key"]+"}",font_size=font_size,bold=index==0))
-            for code_slot in code_slots:
-                kind=code_slot["kind"];slot=code_slot["slot"]
-                example=next((code for label in labels for code in [c for c in label["codes"] if c["kind"]==kind][slot:slot+1]),None)
-                if example:
-                    rect=example["rect"];code_x=max(0,round((rect.x()-first["crop"].left())*sx,3));code_y=max(0,round((rect.y()-first["crop"].top())*sy,3))
-                    code_w=max(3,round(rect.width()*sx,3));code_h=max(3,round(rect.height()*sy,3))
-                else:
-                    code_w=code_h=round(min(width_mm*.41,height_mm*.62),3);code_x=code_y=0
-                    if kind=="datamatrix":
-                        line=next((line for line in reference if re.search(r"01\d{14}21",line["text"].replace(" ",""))),None)
-                        if line:
-                            code_x=max(0,round((line["x"]-first["crop"].left())*sx,3))
-                            code_y=max(0,round((line["y"]-first["crop"].top())*sy-code_h-2,3))
-                template.elements.append(Element(kind=kind,x=code_x,y=code_y,width=code_w,height=code_h,value="{"+code_slot["key"]+"}",gs1=kind=="datamatrix",barcode_type=(example or {}).get("barcode_type","Code 128")))
+            if import_target=="new":
+                template=LabelTemplate(name=f"{Path(path).stem} · PDF",width=width_mm,height=height_mm,elements=[])
+                sx=width_mm/max(crop_w,1);sy=height_mm/max(crop_h,1)
+                if not marking_pdf:
+                    template.elements.append(Element(kind="image",x=0,y=0,width=width_mm,height=height_mm,value="{PDF_RASTER}") )
+                for index,line in enumerate(descriptors):
+                    x=max(0,line["x"]*sx);y=max(0,line["y"]*sy)
+                    element_width=max(4,width_mm-x-.7);element_height=max(2,line["height"]*sy+1.1)
+                    font_size=max(3,round(line["height"]*.92))
+                    element_height=max(element_height,font_size*25.4/72*1.4)
+                    template.elements.append(Element(kind="text",x=round(x,3),y=round(y,3),width=round(element_width,3),height=round(element_height,3),value="{"+line["key"]+"}",font_size=font_size,bold=index==0))
+                for code_slot in code_slots:
+                    kind=code_slot["kind"];slot=code_slot["slot"]
+                    example=next((code for label in labels for code in [c for c in label["codes"] if c["kind"]==kind][slot:slot+1]),None)
+                    if example:
+                        rect=example["rect"];code_x=max(0,round((rect.x()-first["crop"].left())*sx,3));code_y=max(0,round((rect.y()-first["crop"].top())*sy,3))
+                        code_w=max(3,round(rect.width()*sx,3));code_h=max(3,round(rect.height()*sy,3))
+                    else:
+                        code_w=code_h=round(min(width_mm*.41,height_mm*.62),3);code_x=code_y=0
+                        if kind=="datamatrix":
+                            line=next((line for line in reference if re.search(r"01\d{14}21",line["text"].replace(" ",""))),None)
+                            if line:
+                                code_x=max(0,round((line["x"]-first["crop"].left())*sx,3))
+                                code_y=max(0,round((line["y"]-first["crop"].top())*sy-code_h-2,3))
+                    template.elements.append(Element(kind=kind,x=code_x,y=code_y,width=code_w,height=code_h,value="{"+code_slot["key"]+"}",gs1=kind=="datamatrix",barcode_type=(example or {}).get("barcode_type","Code 128")))
             rows=[]
             for label in labels:
                 row={};available=list(label["lines"])
@@ -3834,13 +3885,15 @@ class MainWindow(QMainWindow):
                     values=label["code_values"].get(code_slot["kind"],[])
                     value=values[code_slot["slot"]] if len(values)>code_slot["slot"] else ""
                     row[code_slot["key"]]=normalize_gs1_payload(value) if code_slot["kind"]=="datamatrix" else value
-                if not marking_pdf:row["PDF_RASTER"]=label["raster_data"]
+                if import_target=="new" and not marking_pdf:row["PDF_RASTER"]=label["raster_data"]
                 rows.append(row)
             if not rows:raise ValueError("Не удалось подготовить строки тиража из PDF.")
             code_headers={"qr":"QR","datamatrix":"DataMatrix","barcode":"Штрихкод"}
-            self._load_imported_template(template,import_target);self.headers=[f"Текст {i+1}" for i in range(len(descriptors))]+[code_headers[slot["kind"]]+(f" {slot['slot']+1}" if sum(item["kind"]==slot["kind"] for item in code_slots)>1 else "") for slot in code_slots]
+            self.headers=[f"Текст {i+1}" for i in range(len(descriptors))]+[code_headers[slot["kind"]]+(f" {slot['slot']+1}" if sum(item["kind"]==slot["kind"] for item in code_slots)>1 else "") for slot in code_slots]
             keys=[line["key"] for line in descriptors]+[slot["key"] for slot in code_slots]
             if not marking_pdf:self.headers.append("Растровая графика");keys.append("PDF_RASTER")
+            if import_target=="new":self._load_imported_template(template,import_target)
+            else:self.headers,keys,rows=self._map_pdf_rows_to_current_template(self.headers,keys,rows)
             self.table_keys=keys;self.rows=rows;self.selected_file=path
             self.file_label.setText(Path(path).name);self.detach_btn.setEnabled(True);self.export_btn.setEnabled(True);self.from_spin.setEnabled(True)
             self.field_combo.blockSignals(True);self.field_combo.clear();self.field_combo.addItem("Вручную","");self.field_combo.addItem("Нумерация тиража","SEQ")
@@ -3854,7 +3907,10 @@ class MainWindow(QMainWindow):
                     self.table.setItem(row_index,column,item)
             self.table.blockSignals(False)
             self.from_spin.setMaximum(len(rows));self.count_spin.setMaximum(len(rows));self.count_spin.setValue(len(rows));self.from_spin.setValue(1);self.preview_variant_spin.setValue(1)
-            self.select_element(0);self.update_preview();self.refresh_print_preview()
+            if import_target=="new":self.select_element(0)
+            elif self.document:
+                self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
+            self.update_preview();self.refresh_print_preview()
             csv_path=self._auto_export_pdf_csv(path, self.headers, self.table_keys, self.rows)
             self.status.setText(f"Из PDF извлечено этикеток: {len(rows)} · CSV: {Path(csv_path).name}" if csv_path else f"Из PDF извлечено этикеток: {len(rows)}")
         except Exception as exc:
@@ -3946,30 +4002,31 @@ class MainWindow(QMainWindow):
             records.append(row)
             if progress:progress.setValue(page_count+page_index+1);QApplication.processEvents()
 
-        scale=25.4/72
-        templates={}
-        for kind in kinds:
-            elements=[];native_width=variant_sizes[kind][0]
-            for item in text_descriptors[kind]:
-                x=max(0,item["x"]*scale);y=max(0,item["y"]*scale)
-                w=min(max(.5,item["width"]*scale),max(.5,native_width-x));h=max(.5,item["height"]*scale)
-                elements.append(Element(kind="text",x=round(x,3),y=round(y,3),width=round(w,3),height=round(h,3),
-                    value="{"+item["key"]+"}",font_size=max(3,round(item["height"]*.88,1))))
-            for slot in code_descriptors[kind]:
-                rect=slot["rect"]
-                elements.append(Element(kind=slot["kind"],x=round(max(0,rect.x()*scale),3),y=round(max(0,rect.y()*scale),3),
-                    width=round(max(2,rect.width()*scale),3),height=round(max(2,rect.height()*scale),3),value="{"+slot["key"]+"}",
-                    gs1=slot["kind"]=="datamatrix",barcode_type=slot["barcode_type"],
-                    hri_position="hidden" if slot["kind"]=="barcode" else "bottom"))
-            name="Коробочная этикетка" if kind=="box" else "Товарная этикетка"
-            native_width,native_height=variant_sizes[kind]
-            templates[kind]=LabelTemplate(name=name,width=native_width,height=native_height,elements=elements)
-        blocks=[]
-        for kind,count in runs:
-            identity=None if kind==kinds[0] else f"__pdf_variant_{kind}__"
-            block=CompositionBlock(identity,templates[kind],count);block._variant=kind;blocks.append(block)
-        active_identity=self._composition_identity(blocks[0])
-        self._load_imported_template(templates[kinds[0]],import_target,blocks,active_identity)
+        if import_target=="new":
+            scale=25.4/72
+            templates={}
+            for kind in kinds:
+                elements=[];native_width=variant_sizes[kind][0]
+                for item in text_descriptors[kind]:
+                    x=max(0,item["x"]*scale);y=max(0,item["y"]*scale)
+                    w=min(max(.5,item["width"]*scale),max(.5,native_width-x));h=max(.5,item["height"]*scale)
+                    elements.append(Element(kind="text",x=round(x,3),y=round(y,3),width=round(w,3),height=round(h,3),
+                        value="{"+item["key"]+"}",font_size=max(3,round(item["height"]*.88,1))))
+                for slot in code_descriptors[kind]:
+                    rect=slot["rect"]
+                    elements.append(Element(kind=slot["kind"],x=round(max(0,rect.x()*scale),3),y=round(max(0,rect.y()*scale),3),
+                        width=round(max(2,rect.width()*scale),3),height=round(max(2,rect.height()*scale),3),value="{"+slot["key"]+"}",
+                        gs1=slot["kind"]=="datamatrix",barcode_type=slot["barcode_type"],
+                        hri_position="hidden" if slot["kind"]=="barcode" else "bottom"))
+                name="Коробочная этикетка" if kind=="box" else "Товарная этикетка"
+                native_width,native_height=variant_sizes[kind]
+                templates[kind]=LabelTemplate(name=name,width=native_width,height=native_height,elements=elements)
+            blocks=[]
+            for kind,count in runs:
+                identity=None if kind==kinds[0] else f"__pdf_variant_{kind}__"
+                block=CompositionBlock(identity,templates[kind],count);block._variant=kind;blocks.append(block)
+            active_identity=self._composition_identity(blocks[0])
+            if import_target=="new":self._load_imported_template(templates[kinds[0]],import_target,blocks,active_identity)
         keys=["_PDF_KIND"]
         for kind in kinds:
             for item in text_descriptors[kind]+code_descriptors[kind]:
@@ -3980,6 +4037,7 @@ class MainWindow(QMainWindow):
             elif key.startswith("DATA_MATRIX"):headers.append("DataMatrix"+(" "+key.rsplit("_",1)[-1] if key.endswith(tuple("0123456789")) else ""))
             elif key.startswith("BARCODE"):headers.append("Штрихкод"+(" "+key.rsplit("_",1)[-1] if key.endswith(tuple("0123456789")) else ""))
             elif key.startswith("QR_CODE"):headers.append("QR"+(" "+key.rsplit("_",1)[-1] if key.endswith(tuple("0123456789")) else ""))
+        if import_target=="current":headers,keys,records=self._map_pdf_rows_to_current_template(headers,keys,records)
         self.headers=headers;self.table_keys=keys;self.rows=records;self.selected_file=path
         self.file_label.setText(Path(path).name);self.detach_btn.setEnabled(True);self.export_btn.setEnabled(True);self.from_spin.setEnabled(True)
         self.field_combo.blockSignals(True);self.field_combo.clear();self.field_combo.addItem("Вручную","");self.field_combo.addItem("Нумерация тиража","SEQ")
@@ -3992,7 +4050,10 @@ class MainWindow(QMainWindow):
                 self.table.setItem(index,column,QTableWidgetItem(value))
         self.table.blockSignals(False)
         self.from_spin.setMaximum(len(records));self.count_spin.setMaximum(len(records));self.count_spin.setValue(len(records));self.from_spin.setValue(1);self.preview_variant_spin.setValue(1)
-        self.select_element(0);self.update_preview();self.refresh_print_preview()
+        if import_target=="new":self.select_element(0)
+        elif self.document:
+            self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
+        self.update_preview();self.refresh_print_preview()
         csv_path=self._auto_export_pdf_csv(path,headers,keys,records)
         self.status.setText(f"Из PDF извлечены отдельные объекты · страниц: {len(records)} · шаблонов: {len(kinds)}"+(f" · CSV: {Path(csv_path).name}" if csv_path else ""))
         return True
@@ -4008,13 +4069,49 @@ class MainWindow(QMainWindow):
             self.document["data_dirty"]=True;self.document["dirty"]=True;self._update_tab_title(self.document)
         self.update_preview();self.refresh_print_preview()
 
+    def _map_pdf_rows_to_current_template(self,headers,keys,rows):
+        """Bind extracted PDF values to the current template's existing fields."""
+        target_fields={"text":[],"qr":[],"datamatrix":[],"barcode":[]}
+        for element in self.template.elements:
+            kind="text" if element.kind in ("text","symbol") else element.kind
+            if kind not in target_fields:continue
+            for token in re.findall(r"\{([^{}]+)\}",element.value):
+                if token=="SEQ":continue
+                field_name=token[5:] if token.startswith("GTIN:") else token[7:] if token.startswith("SERIAL:") else token
+                if field_name and field_name not in target_fields[kind]:target_fields[kind].append(field_name)
+
+        def source_kind(key):
+            if key.startswith("PDF_TEXT_"):return "text"
+            if key.startswith("DATA_MATRIX"):return "datamatrix"
+            if key.startswith("QR_CODE"):return "qr"
+            if key.startswith("BARCODE"):return "barcode"
+            return ""
+
+        mapped_headers=[];mapped_keys=[];source_to_target={};used_targets={kind:0 for kind in target_fields}
+        for header,key in zip(headers,keys):
+            kind=source_kind(key)
+            if not kind:continue
+            targets=target_fields[kind];index=used_targets[kind]
+            target_key=targets[index] if index<len(targets) else key
+            used_targets[kind]+=1
+            source_to_target[key]=target_key
+            if target_key not in mapped_keys:
+                mapped_keys.append(target_key);mapped_headers.append(header)
+        mapped_rows=[]
+        for row in rows:
+            mapped={}
+            for source,target in source_to_target.items():
+                mapped[target]=row.get(source,"")
+            mapped_rows.append(mapped)
+        return mapped_headers,mapped_keys,mapped_rows
+
     def _choose_import_target(self,path,is_pdf=False):
         filename=Path(path).name
         dialog=QMessageBox(self);dialog.setIcon(QMessageBox.Icon.Question)
         dialog.setWindowTitle("Импорт PDF" if is_pdf else "Импорт таблицы")
         dialog.setText(f"Куда импортировать файл «{filename}»?")
         if is_pdf:
-            dialog.setInformativeText("Создать новый шаблон — распознать макет PDF в отдельной вкладке. Использовать текущий — заменить макет текущей вкладки распознанным и загрузить данные из PDF.")
+            dialog.setInformativeText("Создать новый шаблон — распознать макет PDF в отдельной вкладке. Использовать текущий — загрузить данные PDF в текущий шаблон, сохранив его элементы и расположение.")
         else:
             dialog.setInformativeText("Создать новый шаблон — открыть пустую вкладку и загрузить в неё таблицу. Использовать текущий — загрузить строки в текущую вкладку.")
         new_button=dialog.addButton("Создать новый шаблон",QMessageBox.ButtonRole.YesRole)
