@@ -13,6 +13,8 @@ import urllib.request
 import tempfile
 import zipfile
 import subprocess
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from collections import OrderedDict
 from io import BytesIO
 from dataclasses import asdict, dataclass, field
@@ -2966,38 +2968,43 @@ class MainWindow(QMainWindow):
             else:
                 page_size=document.pagePointSize(page);page_area=QRectF(0,0,page_size.width(),page_size.height());found=[]
                 scan_errors=[]
-                for scale in (4.0,6.0,8.0):
+                # A single 4× page render is enough for most label PDFs. Avoid
+                # escalating to 6×/8× unless decoding failed: those renders
+                # multiply both memory traffic and ZXing's work several-fold.
+                for scale in (4.0,6.0):
                     image=cls._pdf_render_region(document,page,page_area,scale)
                     if image.isNull():continue
                     from PIL import Image
-                    png=QByteArray();buffer=QBuffer(png);buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-                    if not image.save(buffer,"PNG"):
-                        buffer.close();continue
-                    decoder_image=Image.open(BytesIO(bytes(png))).convert("RGB");buffer.close()
-                    for mode in (zxingcpp.TextMode.Escaped,zxingcpp.TextMode.HRI):
-                        if progress_callback:progress_callback(f"Распознавание кодов: страница {page+1}, масштаб {scale:.0f}×")
-                        try:decoded=zxingcpp.read_barcodes(decoder_image,text_mode=mode)
-                        except Exception as exc:scan_errors.append(str(exc));continue
-                        for item in decoded:
-                            value=str(item.text or "").strip()
-                            if not value:continue
-                            corners=item.position
-                            xs=[float(p.x) for p in (corners.top_left,corners.top_right,corners.bottom_right,corners.bottom_left)]
-                            ys=[float(p.y) for p in (corners.top_left,corners.top_right,corners.bottom_right,corners.bottom_left)]
-                            rect=QRectF(min(xs)*page_size.width()/image.width(),min(ys)*page_size.height()/image.height(),(max(xs)-min(xs))*page_size.width()/image.width(),(max(ys)-min(ys))*page_size.height()/image.height()).adjusted(-1,-1,1,1)
-                            fmt=str(item.format).lower()
-                            kind="qr" if "qr" in fmt else "datamatrix" if "data" in fmt and "matrix" in fmt else "barcode"
-                            if kind=="datamatrix":value=normalize_gs1_payload(value)
-                            if kind=="barcode" and not any(name in fmt for name in ("code128","code39","ean13","upca","itf")):continue
-                            if kind=="barcode" and "ean13" in fmt:barcode_type="EAN-13"
-                            elif kind=="barcode" and "upca" in fmt:barcode_type="UPC-A"
-                            elif kind=="barcode" and "itf" in fmt:barcode_type="ITF"
-                            elif kind=="barcode" and "code39" in fmt:barcode_type="Code 39"
-                            else:barcode_type="Code 128"
-                            duplicate=next((entry for entry in found if entry["kind"]==kind and (entry["rect"].center()-rect.center()).manhattanLength()<max(4,min(rect.width(),rect.height())*.35)),None)
-                            if duplicate is None:found.append({"kind":kind,"text":value,"rect":rect,"barcode_type":barcode_type})
-                            elif len(value.replace("<GS>",""))>len(duplicate["text"].replace("<GS>","")):
-                                duplicate.update(text=value,rect=rect,barcode_type=barcode_type)
+                    # Passing through PNG encoded every full page and decoded
+                    # it again in Pillow. Convert the already-rendered QImage
+                    # directly to RGB bytes instead.
+                    rgb=image.convertToFormat(QImage.Format.Format_RGB888)
+                    decoder_image=Image.frombytes("RGB",(rgb.width(),rgb.height()),rgb.bits().tobytes(),"raw","RGB",rgb.bytesPerLine(),1)
+                    if progress_callback:progress_callback(f"Распознавание кодов: страница {page+1}, масштаб {scale:.0f}×")
+                    try:
+                        decoded=zxingcpp.read_barcodes(decoder_image,text_mode=zxingcpp.TextMode.Escaped)
+                    except Exception as exc:
+                        scan_errors.append(str(exc));continue
+                    for item in decoded:
+                        value=str(item.text or "").strip()
+                        if not value:continue
+                        corners=item.position
+                        xs=[float(p.x) for p in (corners.top_left,corners.top_right,corners.bottom_right,corners.bottom_left)]
+                        ys=[float(p.y) for p in (corners.top_left,corners.top_right,corners.bottom_right,corners.bottom_left)]
+                        rect=QRectF(min(xs)*page_size.width()/image.width(),min(ys)*page_size.height()/image.height(),(max(xs)-min(xs))*page_size.width()/image.width(),(max(ys)-min(ys))*page_size.height()/image.height()).adjusted(-1,-1,1,1)
+                        fmt=str(item.format).lower()
+                        kind="qr" if "qr" in fmt else "datamatrix" if "data" in fmt and "matrix" in fmt else "barcode"
+                        if kind=="datamatrix":value=normalize_gs1_payload(value)
+                        if kind=="barcode" and not any(name in fmt for name in ("code128","code39","ean13","upca","itf")):continue
+                        if kind=="barcode" and "ean13" in fmt:barcode_type="EAN-13"
+                        elif kind=="barcode" and "upca" in fmt:barcode_type="UPC-A"
+                        elif kind=="barcode" and "itf" in fmt:barcode_type="ITF"
+                        elif kind=="barcode" and "code39" in fmt:barcode_type="Code 39"
+                        else:barcode_type="Code 128"
+                        duplicate=next((entry for entry in found if entry["kind"]==kind and (entry["rect"].center()-rect.center()).manhattanLength()<max(4,min(rect.width(),rect.height())*.35)),None)
+                        if duplicate is None:found.append({"kind":kind,"text":value,"rect":rect,"barcode_type":barcode_type})
+                        elif len(value.replace("<GS>",""))>len(duplicate["text"].replace("<GS>","")):
+                            duplicate.update(text=value,rect=rect,barcode_type=barcode_type)
                     if fast and found:break
                 if scan_errors and not found:
                     raise RuntimeError(f"Не удалось запустить распознавание DataMatrix в PDF: {scan_errors[-1]}")
@@ -3716,15 +3723,44 @@ class MainWindow(QMainWindow):
                 progress.setValue(page_index+1);QApplication.processEvents()
             if not labels:raise ValueError("На страницах не удалось выделить текстовые строки этикеток.")
             progress.setRange(0,page_count+len(labels));progress.setValue(page_count);QApplication.processEvents()
-            barcode_page_cache={}
+            # Code recognition is page scoped: scan each distinct page once on
+            # a small worker pool, each worker owning its own QPdfDocument.
+            # This avoids sharing Qt PDF objects across threads while allowing
+            # rendering and ZXing to use multiple CPU cores.
+            pages_to_scan=sorted({label["page"] for label in labels})
+            thread_state=threading.local()
+            def initialize_pdf_worker():
+                worker_document=QPdfDocument()
+                worker_error=worker_document.load(path)
+                if worker_error!=QPdfDocument.Error.None_:
+                    raise RuntimeError(f"Не удалось открыть PDF в потоке распознавания: {worker_error}")
+                thread_state.document=worker_document
+            def scan_pdf_page(page_index):
+                worker_document=thread_state.document
+                size=worker_document.pagePointSize(page_index)
+                area=QRectF(0,0,size.width(),size.height())
+                return page_index,self._pdf_decode_codes(worker_document,page_index,area,fast=True)
+            worker_count=min(4,len(pages_to_scan),max(1,os.cpu_count() or 1))
+            codes_by_page={}
+            with ThreadPoolExecutor(max_workers=worker_count,initializer=initialize_pdf_worker) as pool:
+                pending={pool.submit(scan_pdf_page,page):page for page in pages_to_scan}
+                completed=0
+                while pending:
+                    done,_=wait(pending,timeout=.05,return_when=FIRST_COMPLETED)
+                    for future in done:
+                        page_index,codes=future.result()
+                        codes_by_page[page_index]=codes
+                        del pending[future]
+                        completed+=1
+                        progress.setLabelText(f"Распознавание кодов в PDF · страница {completed} из {len(pages_to_scan)}")
+                        progress.setValue(page_count+completed);QApplication.processEvents()
+                    if not done:QApplication.processEvents()
             raster_page_cache={}
             for label_index,label in enumerate(labels):
                 page_index=label["page"]
                 progress.setLabelText(f"Распознавание объектов и изображений · этикетка {label_index+1} из {len(labels)} (страница {page_index+1})")
                 progress.setValue(page_count+label_index);QApplication.processEvents()
-                def update_code_progress(message):
-                    progress.setLabelText(message);QApplication.processEvents()
-                label["codes"]=self._pdf_decode_codes(document,page_index,label["crop"],barcode_page_cache,update_code_progress,fast=True)
+                label["codes"]=[code for code in codes_by_page.get(page_index,[]) if label["crop"].contains(code["rect"].center())]
                 label["code_values"]={kind:[code["text"] for code in label["codes"] if code["kind"]==kind] for kind in ("qr","datamatrix","barcode")}
                 fallback=self._pdf_join_code_lines(label["lines"])
                 current=label["code_values"]["datamatrix"]
