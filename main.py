@@ -3005,7 +3005,14 @@ class MainWindow(QMainWindow):
         return [sum(group)/len(group) for group in groups]
 
     def _pdf_text_anchors(self,document,progress=None):
-        pattern=re.compile(r"\b[A-Z0-9]{2,}_[A-Z0-9_-]{2,}\b");pages=[]
+        # Label PDFs do not always include a human-readable label name. Marking
+        # PDFs commonly expose only the GS1 payload (AI 01 + GTIN + AI 21).
+        # Treat that stable identifier as an anchor too, so the regular grid
+        # can be inferred from the document's own repeated content.
+        # The serial is often positioned on the next text line in JasperReports
+        # PDFs, so matching the fixed GTIN prefix through AI 21 is sufficient.
+        pattern=re.compile(r"\b(?:[A-Z0-9]{2,}_[A-Z0-9_-]{2,}|0\s*1(?:\s*\d){14}\s*2\s*1)")
+        pages=[]
         for page in range(document.pageCount()):
             if progress:
                 progress.setLabelText(f"Поиск этикеток в PDF · страница {page+1} из {document.pageCount()}")
@@ -3013,14 +3020,23 @@ class MainWindow(QMainWindow):
             text=document.getAllText(page).text();anchors=[]
             for match in pattern.finditer(text):
                 rect=document.getSelectionAtIndex(page,match.start(),len(match.group())).boundingRectangle()
-                if rect.width()>0 and rect.height()>0:anchors.append({"name":match.group(),"x":rect.x(),"y":rect.y(),"rect":rect})
+                if rect.width()>0 and rect.height()>0:
+                    is_gs1=match.group().lstrip().startswith("01") or re.match(r"0\s*1",match.group()) is not None
+                    anchors.append({"name":match.group(),"x":rect.x(),"y":rect.y(),"cx":rect.center().x(),"cy":rect.center().y(),"gs1":is_gs1,"rect":rect})
             pages.append(anchors)
         if progress:
             progress.setValue(document.pageCount());QApplication.processEvents()
         first=next((page for page in pages if len(page)>=2),[])
         if len(first)<2:return pages,[],[]
-        xs=self._cluster_pdf_coordinates([item["x"] for item in first]);ys=self._cluster_pdf_coordinates([item["y"] for item in first])
-        if len(xs)<2 or len(ys)<1 or len(first)<max(2,int(len(xs)*len(ys)*.65)):return pages,[],[]
+        # The GS1 strings are center-aligned and have different lengths, so
+        # their left edges vary even when the labels occupy one column. Cluster
+        # their centers to infer the grid without mistaking text width for a
+        # second column.
+        xs=self._cluster_pdf_coordinates([item.get("cx",item["x"]) for item in first],tolerance=8.0)
+        ys=self._cluster_pdf_coordinates([item.get("cy",item["y"]) for item in first],tolerance=8.0)
+        # A one-column sheet is still a valid repeated-label grid. Accept it
+        # when there are enough repeated anchors to establish a row pitch.
+        if len(xs)<1 or len(ys)<2:return pages,[],[]
         return pages,xs,ys
 
     def _insert_asset(self,path,kind):
@@ -3587,9 +3603,14 @@ class MainWindow(QMainWindow):
                 if self._import_pdf_page_variants(path,document,progress,import_target):return
                 QMessageBox.warning(self,"Не найдена сетка этикеток","Не удалось найти повторяющиеся заголовки этикеток в текстовом слое PDF. Отдельную область можно добавить через инструмент «Элемент PDF».");return
             first_page=next(i for i,page in enumerate(pages) if page);page_size=document.pagePointSize(first_page)
+            marking_pdf=any(anchor.get("gs1") for page in pages for anchor in page)
             xp=sorted(b-a for a,b in zip(xs,xs[1:]));yp=sorted(b-a for a,b in zip(ys,ys[1:]))
             guessed_w=(sum(xp)/len(xp) if xp else page_size.width()/len(xs))*25.4/72
             guessed_h=(sum(yp)/len(yp) if yp else page_size.height()/len(ys))*25.4/72
+            # A single column has no horizontal pitch to measure. Use the
+            # repeated row pitch as a scale reference instead of treating the
+            # full A4 page width as one label.
+            if not xp:guessed_w=guessed_h*1.45
             size_match=re.search(r"(\d{2,3})\s*[xх×]\s*(\d{2,3})",Path(path).stem,re.IGNORECASE)
             if size_match:guessed_w=float(size_match.group(1));guessed_h=float(size_match.group(2))
             detected=sum(len(page) for page in pages)
@@ -3607,7 +3628,15 @@ class MainWindow(QMainWindow):
                     progress.setValue(page_index+1);QApplication.processEvents();continue
                 page_wh=document.pagePointSize(page_index);cells=[]
                 for anchor in anchors:
-                    crop=QRectF(anchor["x"]-offset_x,anchor["y"]-offset_y,crop_w,crop_h).intersected(QRectF(0,0,page_wh.width(),page_wh.height()))
+                    if anchor.get("gs1"):
+                        # For marking-code sheets the code itself is the anchor.
+                        # Centering each cell on it prevents the old header
+                        # offsets from shifting the crop halfway into the next
+                        # label and losing the first item on a page.
+                        crop=QRectF(anchor["cx"]-crop_w/2,anchor["cy"]-crop_h/2,crop_w,crop_h)
+                    else:
+                        crop=QRectF(anchor["x"]-offset_x,anchor["y"]-offset_y,crop_w,crop_h)
+                    crop=crop.intersected(QRectF(0,0,page_wh.width(),page_wh.height()))
                     if crop.width()<10 or crop.height()<10:continue
                     cells.append({"page":page_index,"anchor":anchor,"crop":crop,"lines":[]})
                 text=document.getAllText(page_index).text()
@@ -3642,6 +3671,10 @@ class MainWindow(QMainWindow):
                 label["code_values"]={kind:[code["text"] for code in label["codes"] if code["kind"]==kind] for kind in ("qr","datamatrix","barcode")}
                 fallback=self._pdf_join_code_lines(label["lines"])
                 current=label["code_values"]["datamatrix"]
+                # The readable GS1 text may be split across more lines than the
+                # crop contains. Keep whichever source produced the more
+                # complete payload; never replace a full decoded matrix with a
+                # shorter text-layer fragment.
                 if fallback and (not current or len(fallback.replace("<GS>",""))>len(current[0].replace("<GS>",""))):
                     if current:
                         matrix=next((code for code in label["codes"] if code["kind"]=="datamatrix"),None)
@@ -3649,14 +3682,19 @@ class MainWindow(QMainWindow):
                         label["code_values"]["datamatrix"][0]=fallback
                     else:label["code_values"]["datamatrix"].append(fallback)
                 code_text_lines=self._pdf_gs1_line_indexes(label["lines"])
-                if page_index not in raster_page_cache:
+                if not marking_pdf and page_index not in raster_page_cache:
                     raster_page_cache.clear()
                     progress.setLabelText(f"Сохранение графики · страница {page_index+1}");QApplication.processEvents()
                     page_size=document.pagePointSize(page_index)
                     raster_page_cache[page_index]=self._pdf_render_region(document,page_index,QRectF(0,0,page_size.width(),page_size.height()),4.0)
-                raster_image=self._pdf_region_raster(document,page_index,label["crop"],label["lines"],[code["rect"] for code in label["codes"]],raster_page_cache[page_index])
-                label["raster_data"]=image_to_base64(raster_image);del raster_image
-                label["lines"]=[line for index,line in enumerate(label["lines"]) if index not in code_text_lines]
+                if not marking_pdf:
+                    raster_image=self._pdf_region_raster(document,page_index,label["crop"],label["lines"],[code["rect"] for code in label["codes"]],raster_page_cache[page_index])
+                    label["raster_data"]=image_to_base64(raster_image);del raster_image
+                # In marking PDFs the printed GS1 human-readable line is useful
+                # label text as well as the source for the separate DataMatrix
+                # value, so retain it in the editable text fields.
+                if not marking_pdf:
+                    label["lines"]=[line for index,line in enumerate(label["lines"]) if index not in code_text_lines]
                 progress.setValue(page_count+label_index+1);QApplication.processEvents()
             first=labels[0];reference=first["lines"];descriptors=[]
             for index,line in enumerate(reference,1):descriptors.append({"key":f"PDF_TEXT_{index:02d}","x":line["x"]-first["crop"].left(),"y":line["y"]-first["crop"].top(),"height":line["height"],"width":line["width"],"text":line["text"]})
@@ -3670,7 +3708,8 @@ class MainWindow(QMainWindow):
                     code_slots.append({"kind":kind,"slot":slot,"key":key})
             template=LabelTemplate(name=f"{Path(path).stem} · PDF",width=width_mm,height=height_mm,elements=[])
             sx=width_mm/max(crop_w,1);sy=height_mm/max(crop_h,1)
-            template.elements.append(Element(kind="image",x=0,y=0,width=width_mm,height=height_mm,value="{PDF_RASTER}") )
+            if not marking_pdf:
+                template.elements.append(Element(kind="image",x=0,y=0,width=width_mm,height=height_mm,value="{PDF_RASTER}") )
             for index,line in enumerate(descriptors):
                 x=max(0,line["x"]*sx);y=max(0,line["y"]*sy)
                 element_width=max(4,width_mm-x-.7);element_height=max(2,line["height"]*sy+1.1)
@@ -3702,12 +3741,13 @@ class MainWindow(QMainWindow):
                     values=label["code_values"].get(code_slot["kind"],[])
                     value=values[code_slot["slot"]] if len(values)>code_slot["slot"] else ""
                     row[code_slot["key"]]=normalize_gs1_payload(value) if code_slot["kind"]=="datamatrix" else value
-                row["PDF_RASTER"]=label["raster_data"]
+                if not marking_pdf:row["PDF_RASTER"]=label["raster_data"]
                 rows.append(row)
             if not rows:raise ValueError("Не удалось подготовить строки тиража из PDF.")
             code_headers={"qr":"QR","datamatrix":"DataMatrix","barcode":"Штрихкод"}
-            self._load_imported_template(template,import_target);self.headers=[f"Текст {i+1}" for i in range(len(descriptors))]+[code_headers[slot["kind"]]+(f" {slot['slot']+1}" if sum(item["kind"]==slot["kind"] for item in code_slots)>1 else "") for slot in code_slots]+["Растровая графика"]
-            keys=[line["key"] for line in descriptors]+[slot["key"] for slot in code_slots]+["PDF_RASTER"]
+            self._load_imported_template(template,import_target);self.headers=[f"Текст {i+1}" for i in range(len(descriptors))]+[code_headers[slot["kind"]]+(f" {slot['slot']+1}" if sum(item["kind"]==slot["kind"] for item in code_slots)>1 else "") for slot in code_slots]
+            keys=[line["key"] for line in descriptors]+[slot["key"] for slot in code_slots]
+            if not marking_pdf:self.headers.append("Растровая графика");keys.append("PDF_RASTER")
             self.table_keys=keys;self.rows=rows;self.selected_file=path
             self.file_label.setText(Path(path).name);self.detach_btn.setEnabled(True);self.export_btn.setEnabled(True);self.from_spin.setEnabled(True)
             self.field_combo.blockSignals(True);self.field_combo.clear();self.field_combo.addItem("Вручную","");self.field_combo.addItem("Нумерация тиража","SEQ")
