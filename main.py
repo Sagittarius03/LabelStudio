@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import urllib.request
@@ -1195,7 +1196,9 @@ class LabelCanvas(QWidget):
                     else:self.alignment_y=target
             guide["position"] = round(min(max(raw, 0), limit), 3); self.update(); return
         if self.resize_data is not None and 0 <= self.selected_index < len(self.template.elements) and not self.template.elements[self.selected_index].layer_locked:
-            self._resize_selected(event.position(),preserve_ratio=bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)); self.moved.emit(); self.update(); return
+            self.alignment_x=self.alignment_y=None
+            self._resize_selected(event.position(),preserve_ratio=bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier),
+                                 snap=not bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)); self.moved.emit(); self.update(); return
         if self.group_drag_start is not None and event.buttons() & Qt.MouseButton.LeftButton:
             start,positions=self.group_drag_start;dx=(event.position().x()-start.x())/self.scale;dy=(event.position().y()-start.y())/self.scale
             self.alignment_x=self.alignment_y=None
@@ -1272,7 +1275,7 @@ class LabelCanvas(QWidget):
             if math.hypot(point.x()-handle.x(),point.y()-handle.y())<=8:return name
         return ""
 
-    def _resize_selected(self,point,preserve_ratio=False):
+    def _resize_selected(self,point,preserve_ratio=False,snap=True):
         handle,sx,sy,bx,by,bw,bh,angle=self.resize_data
         dx=point.x()-sx; dy=point.y()-sy; radians=math.radians(angle)
         dx,dy=math.cos(radians)*dx+math.sin(radians)*dy,-math.sin(radians)*dx+math.cos(radians)*dy
@@ -1298,6 +1301,60 @@ class LabelCanvas(QWidget):
             else:el.x=bx
             if top:el.y=round(by+bh-el.height,3)
             else:el.y=by
+        if not snap:return
+        ratio_locked=el.lock_proportions or preserve_ratio
+        candidates=[]
+        if horizontal:candidates.append(self._resize_snap_delta("x",handle))
+        if vertical:candidates.append(self._resize_snap_delta("y",handle))
+        candidates=[item for item in candidates if item is not None]
+        if ratio_locked and candidates:
+            delta,axis,target=min(candidates,key=lambda item:abs(item[0]))
+            self._apply_resize_snap(axis,delta,handle)
+            ratio=bw/max(bh,.001)
+            if axis=="x":
+                el.height=round(el.width/ratio,3);el.y=round(by+bh-el.height,3) if top else by
+                self.alignment_x=target
+            else:
+                el.width=round(el.height*ratio,3);el.x=round(bx+bw-el.width,3) if left else bx
+                self.alignment_y=target
+        else:
+            for delta,axis,target in candidates:
+                self._apply_resize_snap(axis,delta,handle)
+                if axis=="x":self.alignment_x=target
+                else:self.alignment_y=target
+
+    def _resize_snap_delta(self,axis,handle):
+        """Return the closest correction for the edge being dragged."""
+        el=self.template.elements[self.selected_index]
+        if axis=="x":
+            if handle not in ("nw","w","sw","ne","e","se"):return None
+            moving=el.x if handle in ("nw","w","sw") else el.x+el.width
+        else:
+            if handle not in ("nw","n","ne","sw","s","se"):return None
+            moving=el.y if handle in ("nw","n","ne") else el.y+el.height
+        targets=[]
+        for guide in self.template.guides:
+            if (axis=="x" and guide["orientation"]=="vertical") or (axis=="y" and guide["orientation"]=="horizontal"):
+                targets.append(float(guide["position"]))
+        for index,other in enumerate(self.template.elements):
+            if index==self.selected_index:continue
+            center=other.x+other.width/2 if axis=="x" else other.y+other.height/2
+            extent=abs(other.width*math.cos(math.radians(other.rotation)))+abs(other.height*math.sin(math.radians(other.rotation))) if axis=="x" else abs(other.width*math.sin(math.radians(other.rotation)))+abs(other.height*math.cos(math.radians(other.rotation)))
+            targets.extend((center-extent/2,center,center+extent/2))
+        tolerance=6.0/max(self.scale,.01)
+        best=min(((target-moving,target) for target in targets if abs(target-moving)<tolerance),key=lambda item:abs(item[0]),default=None)
+        return (best[0],axis,best[1]) if best else None
+
+    def _apply_resize_snap(self,axis,delta,handle):
+        el=self.template.elements[self.selected_index]
+        if axis=="x":
+            if handle in ("nw","w","sw"):
+                right=el.x+el.width;el.x=round(el.x+delta,3);el.width=round(max(1,right-el.x),3)
+            else:el.width=round(max(1,el.width+delta),3)
+        else:
+            if handle in ("nw","n","ne"):
+                bottom=el.y+el.height;el.y=round(el.y+delta,3);el.height=round(max(1,bottom-el.y),3)
+            else:el.height=round(max(1,el.height+delta),3)
 
     def _snap_axis(self,position,width,height,rotation,axis):
         extent=abs(width*math.cos(math.radians(rotation)))+abs(height*math.sin(math.radians(rotation))) if axis=="x" else abs(width*math.sin(math.radians(rotation)))+abs(height*math.cos(math.radians(rotation)))
@@ -3667,7 +3724,7 @@ class MainWindow(QMainWindow):
                 progress.setValue(page_count+label_index);QApplication.processEvents()
                 def update_code_progress(message):
                     progress.setLabelText(message);QApplication.processEvents()
-                label["codes"]=self._pdf_decode_codes(document,page_index,label["crop"],barcode_page_cache,update_code_progress)
+                label["codes"]=self._pdf_decode_codes(document,page_index,label["crop"],barcode_page_cache,update_code_progress,fast=True)
                 label["code_values"]={kind:[code["text"] for code in label["codes"] if code["kind"]==kind] for kind in ("qr","datamatrix","barcode")}
                 fallback=self._pdf_join_code_lines(label["lines"])
                 current=label["code_values"]["datamatrix"]
@@ -3761,7 +3818,9 @@ class MainWindow(QMainWindow):
                     self.table.setItem(row_index,column,item)
             self.table.blockSignals(False)
             self.from_spin.setMaximum(len(rows));self.count_spin.setMaximum(len(rows));self.count_spin.setValue(len(rows));self.from_spin.setValue(1);self.preview_variant_spin.setValue(1)
-            self.select_element(0);self.update_preview();self.refresh_print_preview();self.status.setText(f"Из PDF извлечено этикеток: {len(rows)}")
+            self.select_element(0);self.update_preview();self.refresh_print_preview()
+            csv_path=self._auto_export_pdf_csv(path, self.headers, self.table_keys, self.rows)
+            self.status.setText(f"Из PDF извлечено этикеток: {len(rows)} · CSV: {Path(csv_path).name}" if csv_path else f"Из PDF извлечено этикеток: {len(rows)}")
         except Exception as exc:
             if progress:progress.close()
             QMessageBox.critical(self,"Не удалось импортировать PDF",str(exc))
@@ -3898,7 +3957,8 @@ class MainWindow(QMainWindow):
         self.table.blockSignals(False)
         self.from_spin.setMaximum(len(records));self.count_spin.setMaximum(len(records));self.count_spin.setValue(len(records));self.from_spin.setValue(1);self.preview_variant_spin.setValue(1)
         self.select_element(0);self.update_preview();self.refresh_print_preview()
-        self.status.setText(f"Из PDF извлечены отдельные объекты · страниц: {len(records)} · шаблонов: {len(kinds)}")
+        csv_path=self._auto_export_pdf_csv(path,headers,keys,records)
+        self.status.setText(f"Из PDF извлечены отдельные объекты · страниц: {len(records)} · шаблонов: {len(kinds)}"+(f" · CSV: {Path(csv_path).name}" if csv_path else ""))
         return True
 
     def _table_cell_changed(self,row_index,column):
@@ -4009,6 +4069,33 @@ class MainWindow(QMainWindow):
             else:raise ValueError("Выберите формат CSV или XLSX.")
             self.status.setText(f"Экспортировано строк: {len(self.rows)} · {Path(path).name}")
         except Exception as exc:QMessageBox.critical(self,"Не удалось экспортировать данные",str(exc))
+
+    def _auto_export_pdf_csv(self,path,headers,keys,rows):
+        """Write a durable CSV beside an imported PDF, without raster blobs."""
+        target=Path(path).with_suffix(".csv")
+        if target.exists():
+            base=target.with_suffix("");index=2
+            while target.exists():
+                target=base.with_name(f"{base.name} ({index})").with_suffix(".csv");index+=1
+        export_keys=[key for key in keys if key!="PDF_RASTER"]
+        export_headers=[header for header,key in zip(headers,keys) if key!="PDF_RASTER"]
+        temporary=None
+        try:
+            with tempfile.NamedTemporaryFile("w",encoding="utf-8-sig",newline="",dir=target.parent,
+                                             prefix=target.name+".",suffix=".tmp",delete=False) as stream:
+                temporary=Path(stream.name)
+                writer=csv.writer(stream);writer.writerow(export_headers)
+                for row in rows:
+                    writer.writerow([("Коробочная" if row.get(key)=="box" else "Товарная") if key=="_PDF_KIND" else row.get(key,"") for key in export_keys])
+                stream.flush();os.fsync(stream.fileno())
+            temporary.replace(target)
+            return target
+        except Exception as exc:
+            if temporary:
+                try:temporary.unlink(missing_ok=True)
+                except OSError:pass
+            QMessageBox.warning(self,"Не удалось автоматически сохранить CSV",f"Данные PDF загружены, но резервный CSV не сохранён:\n{target}\n\n{exc}")
+            return None
 
     def detach_data(self):
         self.rows=[]; self.headers=[];self.table_keys=[]; self.selected_file=""
@@ -4232,7 +4319,11 @@ class MainWindow(QMainWindow):
                     visible_values(template,row)==visible_values(*ordered[0]) for template,row in ordered[1:]))
                 driver_can_copy=(device.supportsMultipleCopies() or "godex" in str(device.printerName()).casefold())
                 use_range_copies=(copies>1 and not dialog.continue_check.isChecked() and driver_can_copy)
-                use_static_quantity=(same_label and driver_can_copy)
+                # Driver-side copies repeat the same physical page content;
+                # with multiple columns that would leave every other column
+                # empty. Expand identical labels in the app so each column is
+                # explicitly painted.
+                use_static_quantity=(same_label and driver_can_copy and dialog.columns==1)
                 if use_range_copies:
                     render_order=ordered[:base_count];driver_copy_count=copies
                 elif use_static_quantity:
